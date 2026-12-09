@@ -44,6 +44,8 @@ library
     Lockness.Services.Archive.Stream
     Lockness.Services.Archive.Types
     Lockness.Services.Provider.Follower
+    Lockness.Services.Provider.TransactionColumns
+    Lockness.Services.Provider.Transactions
 
   build-depends:
     , async
@@ -157,3 +159,39 @@ test-suite devnet-tests
     , lockness-services
     , ouroboros-consensus
     , ouroboros-network:api
+
+test-suite provider-tests
+  import:           warnings
+  type:             exitcode-stdio-1.0
+  hs-source-dirs:   test-provider
+  main-is:          Main.hs
+  default-language: GHC2021
+  ghc-options:      -threaded
+  other-modules:
+    Provider.Cbor
+    Provider.Harness
+    Provider.Model
+    Provider.TransactionsSpec
+    Provider.Wire
+
+  build-depends:
+    , base >=4 && <5
+    , base16-bytestring
+    , bytestring
+    , cardano-crypto-class
+    , cardano-node-clients
+    , containers
+    , data-default-class
+    , dependent-map
+    , dependent-sum
+    , directory
+    , filepath
+    , hspec
+    , lens
+    , lockness-services
+    , QuickCheck
+    , rocksdb-haskell-jprupp
+    , rocksdb-kv-transactions
+    , rocksdb-kv-transactions:kv-transactions
+    , some
+    , temporary

@@ -133,6 +133,8 @@
           {
             packages.lockness-services.components.tests.archive-tests.preCheck =
               "export ARCHIVE_FIXTURES=${./test/fixtures}";
+            packages.lockness-services.components.tests.provider-tests.preCheck =
+              "export PROVIDER_FIXTURES=${./test/fixtures}";
           }
         ];
         inputMap = {
