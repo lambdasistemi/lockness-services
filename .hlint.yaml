@@ -10,5 +10,7 @@
       - Lockness.Services.Archive.Fetch.withArchiveReader
       - Test.FetchSpec
       - Test.LineageSpec
+      - Provider.Harness
+      - Provider.TransactionsSpec
 # The tests state a predicate the way the failure message reads it.
 - ignore: {name: "Use lambda-case"}

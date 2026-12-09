@@ -29,8 +29,26 @@ module Lockness.Services.Provider.TransactionColumns
     , TransactionInverse (..)
     ) where
 
-import Control.Lens (prism')
+import Control.Lens (Prism', prism')
+import Data.Binary.Get
+    ( Get
+    , getByteString
+    , getWord32be
+    , getWord64be
+    , getWord8
+    , runGetOrFail
+    )
+import Data.Binary.Put
+    ( Put
+    , putByteString
+    , putWord32be
+    , putWord64be
+    , putWord8
+    , runPut
+    )
 import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
+import Data.ByteString.Lazy qualified as BL
 import Data.Default.Class (def)
 import Data.Dependent.Map (DMap)
 import Data.Dependent.Sum (DSum ((:=>)))
@@ -100,9 +118,55 @@ transactionFamilies =
 transactionCodecs :: DMap TransactionCols Codecs
 transactionCodecs =
     fromPairList
-        [ LocationCol
-            :=> Codecs
-                (prism' unTxId (const Nothing))
-                (prism' (const mempty) (const Nothing))
-        , BytesCol :=> Codecs (prism' unTxId (const Nothing)) (prism' id Just)
+        [ LocationCol :=> Codecs txIdPrism locationPrism
+        , BytesCol :=> Codecs txIdPrism bytesPrism
         ]
+
+{- | Run a decoder that must consume the whole input. A truncated or
+over-long row is refused rather than read as a shorter one.
+-}
+decodeAll :: Get a -> ByteString -> Maybe a
+decodeAll get bytes =
+    case runGetOrFail get (BL.fromStrict bytes) of
+        Right (rest, _, a) | BL.null rest -> Just a
+        _ -> Nothing
+
+prismOf :: (a -> Put) -> Get a -> Prism' ByteString a
+prismOf put get = prism' (BL.toStrict . runPut . put) (decodeAll get)
+
+hashLength :: Int
+hashLength = 32
+
+putHash :: ByteString -> Put
+putHash h
+    | BS.length h == hashLength = putByteString h
+    | otherwise = error "putHash: a hash is 32 bytes"
+
+getHash :: Get ByteString
+getHash = getByteString hashLength
+
+txIdPrism :: Prism' ByteString TxId
+txIdPrism = prismOf (putHash . unTxId) (TxId <$> getHash)
+
+bytesPrism :: Prism' ByteString ByteString
+bytesPrism = prism' id Just
+
+{- | The slot, the header hash, the position and the validity flag, in
+fixed width: 8, 32, 4 and 1 bytes.
+-}
+locationPrism :: Prism' ByteString TransactionLocation
+locationPrism = prismOf put get
+  where
+    put (TransactionLocation (BlockPoint slot hash) position valid) = do
+        putWord64be slot
+        putHash hash
+        putWord32be position
+        putWord8 (if valid then 1 else 0)
+    get = do
+        point <- BlockPoint <$> getWord64be <*> getHash
+        position <- getWord32be
+        flag <- getWord8
+        case flag of
+            0 -> pure (TransactionLocation point position False)
+            1 -> pure (TransactionLocation point position True)
+            _ -> fail "a validity flag is 0 or 1"

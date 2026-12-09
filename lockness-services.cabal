@@ -86,6 +86,7 @@ library
     , some
     , stm
     , time
+    , transformers
 
 executable archive-scan
   import:           warnings

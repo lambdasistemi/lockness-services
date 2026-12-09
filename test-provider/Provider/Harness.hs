@@ -1,4 +1,3 @@
-{-# HLINT ignore "Avoid lambda" #-}
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE RankNTypes #-}
 
