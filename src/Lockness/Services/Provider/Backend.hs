@@ -19,20 +19,18 @@ differs, or has no creating transaction in the index, the whole read is
 refused as unavailable naming the input: no entry is dropped and the
 stored bytes are never served in place of the block's.
 
-A read at a named point is answered from the snapshot taken when the
-point was the tip. It is refused, naming the point, if the tip is not
-that point or has moved by the time the read finishes; a read at the tip
-is answered from its snapshot and never refused for its point.
+A read at a named point holds the store against commits from before its
+snapshot until it returns, so a point that was held when the read began
+is held when it ends. It is refused, naming the point, if the tip was not
+that point when the read began. A commit waits for the reads of a named
+point and of the held point that are open, and for no others; the
+held point and the seconds since it moved are read while no commit runs.
+A read at the tip takes no part in this and is answered from its
+snapshot, never refused for its point.
 -}
 module Lockness.Services.Provider.Backend
     ( Backend (..)
     , newBackend
-
-      -- * The window of a write
-    , Window
-    , newWindow
-    , windowOpen
-    , inWindow
     ) where
 
 import CSMT.Hashes (Hash (..))
@@ -48,7 +46,6 @@ import Cardano.UTxOCSMT.Application.Run.Config (assetTreeOps)
 import Control.Exception
     ( SomeAsyncException
     , SomeException
-    , bracket_
     , displayException
     , fromException
     , mask_
@@ -61,9 +58,9 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.IORef
     ( IORef
-    , atomicModifyIORef'
     , newIORef
     , readIORef
+    , writeIORef
     )
 import Data.List.NonEmpty qualified as NE
 import Data.Text (Text)
@@ -73,6 +70,12 @@ import Database.KV.Transaction (mapColumns)
 import Lockness.Seam.Objects
 import Lockness.Seam.Provider (Provider (..))
 import Lockness.Services.Archive.Types qualified as Archive
+import Lockness.Services.Provider.Exclusion
+    ( Exclusion
+    , exclusively
+    , newExclusion
+    , sharing
+    )
 import Lockness.Services.Provider.Material
     ( inputOfReference
     , outputSlices
@@ -104,33 +107,32 @@ data Backend = Backend
 
 {- | A backend over a store for a network; the clock gives seconds.
 
-The store it hands out writes as the given one does, and notes each
-write that moved the tip of the store: the instant, for the age of the
-held point. A write that left the tip where it was, a rollback that
-failed or a seed that was not taken, notes nothing. The follower must
-write through it.
+The store it hands out writes as the given one does, holds each write
+alone against the reads of a named point, and notes each write that
+moved the tip of the store: the instant, for the age of the held point.
+A write that left the tip where it was, a rollback that failed or a
+seed that was not taken, notes nothing. The follower must write
+through it.
 -}
 newBackend :: Network -> IO Word64 -> ProviderStore -> IO Backend
 newBackend network clock store = do
     start <- clock
-    cursor <- newIORef (Cursor 0 start)
-    -- odd while a write runs
-    window <- newWindow
+    movedAt <- newIORef start
+    lock <- newExclusion
     let tipNow = storeRead store tipPoint
-        -- A write. Its commit, the look at the tip after it and the
-        -- publication of the move are not to be cut apart by a
-        -- cancellation: the write runs masked, which delivers a cancellation
-        -- only where the write waits, and what follows it not at all.
+        -- A write, alone against the reads of a named point: its commit,
+        -- the look at the tip after it and the publication of the move
+        -- are held together. Cancellation is not to cut them apart: the
+        -- write runs masked, which delivers a cancellation only where the
+        -- write waits, and what follows it not at all.
         writing :: IO a -> IO a
-        writing write = inWindow (pure ()) window $ mask_ $ do
+        writing write = exclusively lock $ mask_ $ do
             before <- tipNow
             result <- write
             uninterruptibleMask_ $ do
                 after <- tipNow
-                when (before /= after) $ do
-                    now <- clock
-                    atomicModifyIORef' cursor $ \(Cursor moves _) ->
-                        (Cursor (moves + 1) now, ())
+                when (before /= after) $
+                    clock >>= writeIORef movedAt
             pure result
         noted =
             store
@@ -141,58 +143,17 @@ newBackend network clock store = do
     pure
         Backend
             { backendStore = noted
-            , backendProvider = provider network clock store cursor window
+            , backendProvider = provider network clock store movedAt lock
             }
-
-{- | How many times a write moved the tip of the store, and when the last did,
-kept in one cell so that a read has both or neither of a move.
--}
-data Cursor
-    = Cursor
-        !Word64
-        -- ^ the moves so far
-        !Word64
-        -- ^ the instant of the last
-
-{- | Whether a write is running, as a count that changes when one begins
-and when it ends: odd while a write runs. A read that sees the same even
-count before and after was made with no write running.
--}
-newtype Window = Window (IORef Word64)
-
--- | A window with no write running.
-newWindow :: IO Window
-newWindow = Window <$> newIORef 0
-
--- | The count of the window.
-windowCount :: Window -> IO Word64
-windowCount (Window count) = readIORef count
-
--- | Is a write running?
-windowOpen :: Window -> IO Bool
-windowOpen window = odd <$> windowCount window
-
-{- | Run an action with the window open. The action given first runs right
-after the window opens, before the write. Opening and closing are
-installed together, so an exception thrown to the thread after the
-window opened, or while the opening action runs and does not wait, leaves
-the window shut. An opening action that waits can be cancelled before the
-window is open, and then the count is as it was found.
--}
-inWindow :: IO () -> Window -> IO a -> IO a
-inWindow opened (Window count) =
-    bracket_ (bump >> opened) bump
-  where
-    bump = atomicModifyIORef' count (\n -> (n + 1, ()))
 
 provider
     :: Network
     -> IO Word64
     -> ProviderStore
-    -> IORef Cursor
-    -> Window
+    -> IORef Word64
+    -> Exclusion
     -> Provider
-provider network clock store cursor epoch =
+provider network clock store movedAt lock =
     Provider
         { providerOutputs = outputs
         , providerProtocolParameters =
@@ -266,23 +227,15 @@ provider network clock store cursor epoch =
             )
             request
 
-    -- the point and the seconds since it moved are of one moment: when a
-    -- write ran during the read, the read is made again
+    -- the point and the seconds since it moved are of one moment: no
+    -- commit runs while they are read
     points request =
-        guarded (pointsRequestNetwork request) (stable (50 :: Int))
-      where
-        stable 0 =
-            pure $
-                unavailable "the tip moved all through the read of the held point"
-        stable tries = do
-            before <- windowCount epoch
-            tip <- readStore store tipPoint
-            now <- clock
-            Cursor _ since <- readIORef cursor
-            after <- windowCount epoch
-            if not (even before && before == after)
-                then stable (tries - 1)
-                else pure $ case tip of
+        guarded (pointsRequestNetwork request) $
+            sharing lock $ do
+                tip <- readStore store tipPoint
+                now <- clock
+                since <- readIORef movedAt
+                pure $ case tip of
                     Left refusal -> Left refusal
                     Right Nothing -> Right (answer AtTip [])
                     Right (Just point) ->
@@ -337,42 +290,34 @@ provider network clock store cursor epoch =
                     pure . Left . RefuseNotCovered $
                         NotCoveredRefusal OperationOutputs
 
-    readAddress at address = do
-        -- the moves of the tip before the read and after it: the tip was
-        -- held all through the read only if none was made, and no write is
-        -- still running whose move is not yet counted
-        Cursor before _ <- readIORef cursor
-        read' <- readStore store (outputsRead address)
-        Cursor after _ <- readIORef cursor
-        running <- windowOpen epoch
-        case read' of
-            Left refusal -> pure (Left refusal)
-            Right (point, built, assetRoot, creators)
-                | Just named <- namedPoint at
-                , not (stoodStill point (before == after && not running) named) ->
-                    pure . Left . RefuseUnavailablePoint $
-                        UnavailablePointRefusal network named
-                | otherwise -> case built of
-                    Left AddressTreeNotBuilt ->
-                        pure $
-                            unavailable
-                                "the address tree is not built: no block has been followed yet"
-                    Right AddressReads{arOutputs} -> case point of
-                        Nothing ->
-                            pure (unavailable "the store holds no block")
-                        Just held ->
-                            case traverse evidenced (zip arOutputs creators) of
-                                Left reason -> pure (unavailable reason)
-                                Right proven ->
-                                    pure (served' held assetRoot proven)
-
-    namedPoint = \case
-        AtPoint named -> Just named
-        AtTip -> Nothing
-
-    -- the tip was the named point when the read began, and was not moved
-    stoodStill point held named =
-        held && fmap chainPoint point == Just named
+    -- a read of a named point holds off the commits of the store from
+    -- before its snapshot until it returns: the point held when it began
+    -- is held when it ends, and is the tip its snapshot reads
+    readAddress at address = case at of
+        AtTip -> reading Nothing
+        AtPoint named -> sharing lock (reading (Just named))
+      where
+        reading named =
+            readStore store (outputsRead address) >>= \case
+                Left refusal -> pure (Left refusal)
+                Right (point, built, assetRoot, creators)
+                    | Just asked <- named
+                    , fmap chainPoint point /= Just asked ->
+                        pure . Left . RefuseUnavailablePoint $
+                            UnavailablePointRefusal network asked
+                    | otherwise -> case built of
+                        Left AddressTreeNotBuilt ->
+                            pure $
+                                unavailable
+                                    "the address tree is not built: no block has been followed yet"
+                        Right AddressReads{arOutputs} -> case point of
+                            Nothing ->
+                                pure (unavailable "the store holds no block")
+                            Just held ->
+                                case traverse evidenced (zip arOutputs creators) of
+                                    Left reason -> pure (unavailable reason)
+                                    Right proven ->
+                                        pure (served' held assetRoot proven)
 
     served' held assetRoot proven =
         case (proven, assetRoot) of

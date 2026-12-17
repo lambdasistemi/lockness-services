@@ -45,6 +45,7 @@ library
     Lockness.Services.Archive.Types
     Lockness.Services.Provider.Backend
     Lockness.Services.Provider.Evidence
+    Lockness.Services.Provider.Exclusion
     Lockness.Services.Provider.Follower
     Lockness.Services.Provider.Material
     Lockness.Services.Provider.Store

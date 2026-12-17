@@ -79,11 +79,6 @@ import Lockness.Seam.Reader
     , withProvider
     )
 import Lockness.Services.Archive.Types qualified as Archive
-import Lockness.Services.Provider.Backend
-    ( inWindow
-    , newWindow
-    , windowOpen
-    )
 import Lockness.Services.Provider.Evidence
     ( verifyOutputs
     , verifyOutputsAgainst
@@ -1113,26 +1108,6 @@ profileAndCursor template = describe "profile, served network and the held point
                 writeIORef (rgClock rig) 1010
                 heldSinceMoved <$> held rig `shouldReturn` 10
     it
-        "a write cancelled at any moment, however soon after it opened its window, leaves the window shut"
-        $ do
-            shutter <- newWindow
-            started <- newEmptyMVar
-            finished <- newEmptyMVar
-            counter <- newIORef (0 :: Int)
-            let busy = forM_ [1 .. 3000000 :: Int] $ \_ -> modifyIORef' counter (+ 1)
-            opening <-
-                forkIO $
-                    try @AsyncException
-                        (inWindow (putMVar started () >> busy) shutter (pure ()))
-                        >>= putMVar finished
-            takeMVar started
-            -- the window is open, and the opening is not over
-            windowOpen shutter `shouldReturn` True
-            throwTo opening ThreadKilled
-            timeout 10000000 (takeMVar finished)
-                `shouldReturn` Just (Left ThreadKilled)
-            windowOpen shutter `shouldReturn` False
-    it
         "a move whose publication is met by a cancellation is still dated"
         $ do
             hook <- newHook
@@ -1611,7 +1586,7 @@ batchesWhileTheChainMoves template =
                         during `shouldBe` Right atStart
                         followBlock (rgDriver rig) (prNext chain)
             it
-                "the held point and the seconds since it moved are of one moment: a block committed at any moment of the read gives the point and age before it, or after it, never one of each"
+                "the held point and the seconds since it moved are of one moment: a block committed at any moment of the read waits for it, and the read gives the point and age before the block"
                 $ do
                     -- one rig for each moment, since a write moves the age
                     hook <- newHook
@@ -1626,19 +1601,18 @@ batchesWhileTheChainMoves template =
                         withRigHooked hooked' $ \rig -> do
                             start rig
                             writeIORef (rgClock rig) 1050
-                            during <-
-                                writingDuring
+                            Around during _ _ <-
+                                writingAround
                                     hooked'
                                     at
                                     (followBlock (rgDriver rig) (prNext chain))
+                                    (pure ())
                                     (providerPoints (rgProvider rig) (PointsRequest net))
                             got <- answered during
                             let seen = [(heldPoint p, heldSinceMoved p) | p <- answerValue got]
-                            -- the clock reads 1050 throughout; the chain was applied at 1000
+                            -- the clock reads 1050 throughout; the chain was applied at 1000, and the block waits
                             seen
-                                `shouldSatisfy` ( `elem`
-                                                    [[(tipPointOf (prTip chain), 50)], [(tipPointOf (prNext chain), 0)]]
-                                                )
+                                `shouldBe` [(tipPointOf (prTip chain), 50)]
                             case seen of
                                 [(point, _)] -> answerAt got `shouldBe` AtPoint point
                                 _ -> expectationFailure (show seen)
