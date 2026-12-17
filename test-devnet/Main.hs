@@ -106,6 +106,7 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.Timeout (timeout)
 import Test.Hspec
     ( aroundAll
+    , aroundAllWith
     , describe
     , expectationFailure
     , hspec
@@ -129,48 +130,58 @@ main =
                 do
                     it "starts a node from the genesis of the devnet library" $
                         queryTip >=> (`shouldSatisfy` (/= Nothing))
-                    it
-                        "has the follower write blocks into the store until the \
-                        \store's point is the node's tip, above block zero, and \
-                        \keep up with it"
-                        $ \socket -> withProvider socket $ \store -> do
-                            seen <- newIORef (Nothing, Nothing)
-                            first <- reach socket store seen warmUpBlocks
-                            -- a follower that stopped applying after some
-                            -- blocks has matched the tip once; it cannot match
-                            -- it again after the node has moved on
-                            _ <- reach socket store seen (first + keepUpBlocks)
-                            pure ()
-                    it
-                        "finds a submitted payment by its identifier and, in \
-                        \the same read, its output at the paid address with a \
-                        \proof that verifies"
-                        $ \socket -> withProvider socket $ \store -> do
-                            seen <- newIORef (Nothing, Nothing)
-                            _ <- reach socket store seen 1
-                            payment <- pay socket
-                            (snapshot, entry) <- untilFound store payment
-                            teValid entry `shouldBe` True
-                            snPoint snapshot
-                                `shouldSatisfy` maybe
-                                    False
-                                    ( (>= Archive.bpSlot (teBlock entry))
-                                        . Archive.bpSlot
-                                    )
-                            answeredAt
-                                (pmAddress payment)
-                                snapshot
-                                [(pmReference payment, pmOutput payment)]
-                            funds <-
-                                readSnapshot
-                                    store
+                    -- one follower and one store for what follows
+                    aroundAllWith withFollowedStore $ do
+                        it
+                            "has the follower write blocks into the store \
+                            \until the store's point is the node's tip, with \
+                            \the address tree built, and keep up with it"
+                            $ \(socket, store) -> do
+                                seen <- newIORef (Nothing, Nothing)
+                                first <-
+                                    reach socket store seen warmUpBlocks
+                                -- a follower that stopped applying after
+                                -- some blocks has matched the tip once; it
+                                -- cannot match it again after the node has
+                                -- moved on
+                                _ <-
+                                    reach
+                                        socket
+                                        store
+                                        seen
+                                        (first + keepUpBlocks)
+                                pure ()
+                        it
+                            "finds a submitted payment by its identifier \
+                            \in that store and, in the same read, its output \
+                            \at the paid address with a proof that verifies"
+                            $ \(socket, store) -> do
+                                seen <- newIORef (Nothing, Nothing)
+                                _ <- reach socket store seen 1
+                                payment <- pay socket
+                                (snapshot, entry) <- untilFound store payment
+                                teValid entry `shouldBe` True
+                                snPoint snapshot
+                                    `shouldSatisfy` maybe
+                                        False
+                                        ( (>= Archive.bpSlot (teBlock entry))
+                                            . Archive.bpSlot
+                                        )
+                                answeredAt
+                                    (pmAddress payment)
+                                    snapshot
+                                    [(pmReference payment, pmOutput payment)]
+                                funds <- readFunds store
+                                -- the genesis output is spent, the change
+                                -- is there
+                                answeredAt
                                     (serialiseAddr genesisAddr)
-                                    []
-                            -- the genesis output is spent, the change is there
-                            answeredAt
-                                (serialiseAddr genesisAddr)
-                                funds
-                                [(pmChangeReference payment, pmChange payment)]
+                                    funds
+                                    [
+                                        ( pmChangeReference payment
+                                        , pmChange payment
+                                        )
+                                    ]
 
 {- | The follower must match a tip that is already this many blocks long,
 ten seconds of devnet, and then match it again after the node has added
@@ -234,43 +245,59 @@ queryTip socket = do
                             }
                 _ -> Nothing
 
--- | The point the store's reads name.
-storePoint :: ProviderStore -> IO (Maybe Archive.BlockPoint)
-storePoint store =
-    snPoint <$> readSnapshot store (serialiseAddr genesisAddr) []
+-- | A new store followed from the origin, next to the node's socket.
+withFollowedStore
+    :: ((FilePath, ProviderStore) -> IO ()) -> FilePath -> IO ()
+withFollowedStore action socket =
+    withProvider socket $ \store -> action (socket, store)
+
+-- | One read of the store at the genesis funds' address.
+readFunds :: ProviderStore -> IO Snapshot
+readFunds store = readSnapshot store (serialiseAddr genesisAddr) []
+
+{- | The point of a read that also answers the genesis address from a
+built address tree: a root, at least one output, every proof verifying.
+-}
+provenPoint :: Snapshot -> Maybe Archive.BlockPoint
+provenPoint snapshot = case snAddress snapshot of
+    Right (AddressReads root@(Just _) outputs@(_ : _))
+        | all (verifyOutput (serialiseAddr genesisAddr) root) outputs ->
+            snPoint snapshot
+    _ -> Nothing
 
 {- | The node keeps producing blocks, a block every tenth of a second, so
-the node's tip is read between two reads of the store's point,
-repeatedly, until the tip is the store's point and its block number is at
-least the given one. Returns that block number. The last reads are kept
-for the failure message.
+the node's tip is read between two reads of the store, repeatedly, until
+one of the two names the tip as its point with a proven answer and the
+tip's block number is at least the given one. Returns that block number.
+The last reads are kept for the failure message.
 -}
 reach
     :: FilePath
     -> ProviderStore
-    -> IORef (Maybe Archive.BlockPoint, Maybe Tip)
+    -> IORef (Maybe (Maybe Archive.BlockPoint), Maybe Tip)
     -> Word64
     -> IO Word64
 reach socket store seen minimumBlock =
     timeout (60 * seconds) go >>= maybe failure pure
   where
     go = do
-        before <- storePoint store
+        before <- readFunds store
         tip <- queryTip socket
-        after <- storePoint store
-        writeIORef seen (after, tip)
+        after <- readFunds store
+        writeIORef seen (Just (snPoint after), tip)
         case tip of
             Just t
                 | tipBlockNumber t >= minimumBlock
-                , Just (tipPoint t) `elem` [before, after] ->
+                , Just (tipPoint t)
+                    `elem` [provenPoint before, provenPoint after] ->
                     pure (tipBlockNumber t)
             _ -> threadDelay 20000 >> go
     failure = do
         observed <- readIORef seen
         ioError $
             userError $
-                "within a minute the store's point never equalled the node's \
-                \tip; last seen (store, node): "
+                "within a minute no read of the store named the node's tip \
+                \with a proven answer; last seen (store point, node tip): "
                     <> show observed
 
 -- | A payment from the genesis funds to an address nobody has used.

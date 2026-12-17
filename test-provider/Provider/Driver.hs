@@ -1,3 +1,4 @@
+{-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE RecordWildCards #-}
 
 {- |
@@ -28,11 +29,12 @@ module Provider.Driver
     , Record
     , readState
     , referenceRoots
+    , referenceAnswer
     , withStoreAt
     , withFreshStore
     ) where
 
-import CSMT.Hashes (Hash)
+import CSMT.Hashes (Hash, generateInclusionProof)
 import CSMT.Interface (root)
 import Cardano.Node.Client.N2C.ChainSync (Fetched (..), HeaderPoint)
 import Cardano.UTxOCSMT.Application.Database.Embed
@@ -69,7 +71,7 @@ import ChainFollower
     , ProgressOrRewind (..)
     )
 import ChainFollower.Rollbacks.Types (RollbackPoint)
-import Control.Monad (forM_)
+import Control.Monad (forM, forM_)
 import Data.ByteString (ByteString)
 import Data.ByteString.Lazy (LazyByteString)
 import Data.ByteString.Lazy qualified as BL
@@ -103,11 +105,17 @@ import Lockness.Services.Provider.TransactionColumns
     , TransactionInverse
     , TransactionLocation
     )
+import Lockness.Services.Provider.Trees (ProvenOutput (..))
 import Ouroboros.Network.Block (SlotNo (..))
 import Ouroboros.Network.Block qualified as Network
 import Ouroboros.Network.Point (WithOrigin (..))
 import Provider.Blocks (Built (..))
-import Provider.Chain (Event (..), Model (..), Unspent (..))
+import Provider.Chain
+    ( Event (..)
+    , Model (..)
+    , Unspent (..)
+    , unspentAt
+    )
 import System.IO.Temp (withSystemTempDirectory)
 
 newtype Driver
@@ -206,11 +214,17 @@ readState store = storeRead store $ do
     ssRecords <- entries EmbeddedRollbacks
     pure StoreState{..}
 
-{- | The roots of the address tree and the asset tree of the model's
-unspent outputs, inserted into empty trees in memory.
+-- | The trees' columns, outside any store.
+type TreeColumns = Columns Point Hash LazyByteString LazyByteString
+
+{- | Read trees built in memory from the model's unspent outputs alone:
+the address tree and the asset tree, never the store's.
 -}
-referenceRoots :: Model -> IO (Maybe Hash, Maybe Hash)
-referenceRoots model = do
+withReferenceTrees
+    :: Model
+    -> (forall cf op. Transaction IO cf TreeColumns op a)
+    -> IO a
+withReferenceTrees model reading = do
     database <- mkInMemoryDatabase (mkColumns [0 ..] (codecs prisms))
     runner <- newRunTransaction database
     let addressTree = mkCSMTOps (fromKV context) (hashing context)
@@ -222,9 +236,39 @@ referenceRoots model = do
                 value = BL.fromStrict (uBytes unspent)
             assetTreeInsert assetTree key value
             csmtInsert addressTree key value
+        reading
+
+{- | The roots of the address tree and the asset tree of the model's
+unspent outputs.
+-}
+referenceRoots :: Model -> IO (Maybe Hash, Maybe Hash)
+referenceRoots model =
+    withReferenceTrees model $
         (,)
             <$> root (hashing context) CSMTCol []
-            <*> assetRootHash assetTree
+            <*> assetRootHash
+                ( mkAssetTreeOps
+                    (fromKV context)
+                    (hashing context)
+                    BL.toStrict
+                )
+
+{- | The root and the proven outputs of an address as the engine proves
+them over the model's outputs, without the follower or the store.
+-}
+referenceAnswer :: Model -> Int -> IO (Maybe Hash, [ProvenOutput])
+referenceAnswer model address =
+    withReferenceTrees model $ do
+        top <- root (hashing context) CSMTCol []
+        outputs <- forM (unspentAt address model) $ \(reference, bytes) -> do
+            proven <-
+                generateInclusionProof
+                    (fromKV context)
+                    KVCol
+                    CSMTCol
+                    (BL.fromStrict reference)
+            pure (ProvenOutput reference bytes (snd <$> proven))
+        pure (top, outputs)
 
 withStoreAt :: FilePath -> (ProviderStore -> IO a) -> IO a
 withStoreAt = withProviderStore

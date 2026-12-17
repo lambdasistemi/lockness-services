@@ -43,7 +43,7 @@ module Provider.Chain
     ) where
 
 import Data.ByteString (ByteString)
-import Data.List (nub)
+import Data.List (inits, nub, tails)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
@@ -337,7 +337,7 @@ genScript = do
     opening <- vectorOf restored (Apply <$> genSeeds)
     following <-
         chooseInt (2, 3) >>= \k -> vectorOf k (Apply <$> genSeeds)
-    n <- chooseInt (0, 8)
+    n <- chooseInt (2, 10)
     rest <- vectorOf n genStep
     pure (Script restored (opening <> following <> rest))
   where
@@ -438,11 +438,12 @@ reached template script =
             , referenceBytes i 0
                 `notElem` Map.keys (mUnspent after <> mUnspent before)
             ]
+    -- a rollback followed by a block the chain never held: applying the
+    -- undone block again is not a fork
     forks =
         length
             [ ()
-            | ((RolledBack{}, _), (Applied _ b, _)) <- zip events (drop 1 events)
-            , btHash b `notElem` earlierHashes b
+            | (earlier, (RolledBack{}, _) : (Applied _ b, _) : _) <-
+                zip (inits events) (tails events)
+            , btHash b `notElem` [btHash x | (Applied _ x, _) <- earlier]
             ]
-    earlierHashes b =
-        takeWhile (/= btHash b) hashes

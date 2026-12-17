@@ -42,6 +42,7 @@ import ChainFollower.Backend
     , Restoring (..)
     )
 import ChainFollower.Rollbacks.Types (RollbackPoint (..))
+import Control.Concurrent.Async (wait, withAsync)
 import Control.Exception
     ( Exception
     , SomeException
@@ -68,10 +69,12 @@ import Data.Maybe (isJust, isNothing)
 import Database.KV.Database (Database (..), mkColumns)
 import Database.KV.RocksDB (mkRocksDBDatabase)
 import Database.KV.Transaction
-    ( RunTransaction (..)
+    ( KV
+    , RunTransaction (..)
     , Transaction
     , insert
     , newRunTransaction
+    , query
     )
 import Database.RocksDB qualified as RocksDB
 import Lockness.Services.Archive.Extract (extractBlockFacts)
@@ -105,6 +108,7 @@ import Provider.Driver
 import Provider.Harness
 import Provider.Wire (blake2b, bodyOf)
 import System.IO.Temp (withSystemTempDirectory)
+import System.Timeout (timeout)
 import Test.Hspec
 import Test.QuickCheck.Gen (unGen)
 import Test.QuickCheck.Random (mkQCGen)
@@ -131,27 +135,37 @@ spec = do
 nonVacuity :: HeaderTemplate -> Expectation
 nonVacuity template = do
     let total f = sum (f . reached template <$> corpus)
-        atLeast :: String -> Int -> (Reached -> Int) -> Expectation
-        atLeast name wanted f =
-            (name, total f) `shouldSatisfy` ((>= wanted) . snd)
-    atLeast "blocks" 200 rcBlocks
-    atLeast "empty blocks" 20 rcEmptyBlocks
-    atLeast
-        "invalid transactions taking collateral"
-        20
-        rcInvalidWithCollateral
-    atLeast "collateral returns" 10 rcCollateralReturns
-    atLeast
-        "spends of an output created in the same block"
-        5
-        rcSpendsSameBlock
-    atLeast "outputs holding assets" 50 rcAssetOutputs
-    atLeast "rollbacks" 40 rcRollbacks
-    atLeast "rollbacks of two or more blocks" 10 rcDeepRollbacks
-    atLeast "forks after a rollback" 10 rcForks
-    atLeast "blocks applied again" 10 rcReapplied
-    atLeast "restored blocks" 30 rcRestored
-    atLeast "addresses holding several outputs" 100 rcSharedAddress
+        short =
+            [ (name, total f, wanted)
+            | (name, wanted, f) <- thresholds
+            , total f < wanted
+            ]
+    -- each entry: the case, how often the chains reach it, the floor
+    short `shouldBe` []
+  where
+    thresholds :: [(String, Int, Reached -> Int)]
+    thresholds =
+        [ ("blocks", 200, rcBlocks)
+        , ("empty blocks", 20, rcEmptyBlocks)
+        ,
+            ( "invalid transactions taking collateral"
+            , 20
+            , rcInvalidWithCollateral
+            )
+        , ("collateral returns", 10, rcCollateralReturns)
+        ,
+            ( "spends of an output created in the same block"
+            , 5
+            , rcSpendsSameBlock
+            )
+        , ("outputs holding assets", 50, rcAssetOutputs)
+        , ("rollbacks", 40, rcRollbacks)
+        , ("rollbacks of two or more blocks", 10, rcDeepRollbacks)
+        , ("forks after a rollback", 10, rcForks)
+        , ("blocks applied again", 10, rcReapplied)
+        , ("restored blocks", 30, rcRestored)
+        , ("addresses holding several outputs", 100, rcSharedAddress)
+        ]
 
 -- Checks over every generated chain ------------------------------------
 
@@ -502,15 +516,21 @@ data Prepared = Prepared
     , prTip :: Built
     , prTipModel :: Model
     , prNext :: Built
+    , prNextModel :: Model
     }
 
 prepared :: HeaderTemplate -> Prepared
 prepared template =
-    Prepared events tip model next
+    Prepared events tip model next nextModel
   where
     opening =
         [ TxSeed [] [OutputSeed 0 Nothing, OutputSeed 1 (Just 0)] True 0 Nothing
-        , TxSeed [] [OutputSeed 0 (Just 1), OutputSeed 2 Nothing] True 0 Nothing
+        , TxSeed
+            []
+            [OutputSeed 0 (Just 1), OutputSeed 2 Nothing, OutputSeed 0 Nothing]
+            True
+            0
+            Nothing
         ]
     script =
         Script
@@ -523,7 +543,7 @@ prepared template =
     (tip, model) = case reverse events of
         ((Applied _ b, m) : _) -> (b, m)
         _ -> error "prepared: the script ends with a block"
-    (next, _) =
+    (next, nextModel) =
         nextBlock
             template
             (btNumber tip + 1)
@@ -550,33 +570,13 @@ oneBatch template = describe "a block that fails part way" $ do
                     <> " leaves every column as before, and applying the block again gives the same store"
                 )
                 $ do
-                    clean <- withFreshStore $ \store -> do
-                        driver <- newDriver (providerChain store)
-                        mapM_ (runEvent driver . fst) (prBefore chain)
-                        start <- readState store
-                        followBlock driver (prNext chain)
-                        written <- readState store
-                        pure (start, written)
-                    let (cleanBefore, cleanAfter) = clean
-                    -- the block changes every part of the store
-                    forM_
-                        [ ssLocations `differ` (cleanBefore, cleanAfter)
-                        , ssBytes `differ` (cleanBefore, cleanAfter)
-                        , ssUtxo `differ` (cleanBefore, cleanAfter)
-                        , ssAddressRoot `differ` (cleanBefore, cleanAfter)
-                        , ssAssetRoot `differ` (cleanBefore, cleanAfter)
-                        , ssTip `differ` (cleanBefore, cleanAfter)
-                        , ssHead `differ` (cleanBefore, cleanAfter)
-                        , ssRecords `differ` (cleanBefore, cleanAfter)
-                        ]
-                        (`shouldBe` True)
-                    withFreshStore $ \store -> do
+                    (untouched, retried) <- withFreshStore $ \store -> do
                         inCaller <- newIORef False
                         inTrees <- newIORef False
-                        driver <- newDriver (failingChain inCaller inTrees store)
+                        driver <-
+                            newDriver (failingChain inCaller inTrees store)
                         mapM_ (runEvent driver . fst) (prBefore chain)
                         start <- readState store
-                        start `shouldBe` cleanBefore
                         let armed = pick (inCaller, inTrees)
                         writeIORef armed True
                         followBlock driver (prNext chain)
@@ -584,11 +584,30 @@ oneBatch template = describe "a block that fails part way" $ do
                         readState store `shouldReturn` start
                         writeIORef armed False
                         followBlock driver (prNext chain)
-                        readState store `shouldReturn` cleanAfter
+                        (start,) <$> readState store
+                    (cleanBefore, cleanAfter) <- withFreshStore $ \store -> do
+                        driver <- newDriver (providerChain store)
+                        mapM_ (runEvent driver . fst) (prBefore chain)
+                        start <- readState store
+                        followBlock driver (prNext chain)
+                        (start,) <$> readState store
+                    untouched `shouldBe` cleanBefore
+                    retried `shouldBe` cleanAfter
+                    -- the block changes every part of the store
+                    let differ field =
+                            field cleanBefore /= field cleanAfter
+                    [ differ ssLocations
+                        , differ ssBytes
+                        , differ ssUtxo
+                        , differ ssAddressRoot
+                        , differ ssAssetRoot
+                        , differ ssTip
+                        , differ ssHead
+                        , differ ssRecords
+                        ]
+                        `shouldBe` replicate 8 True
     check "the transaction columns' part, after its writes" fst
     check "the trees' part" snd
-  where
-    differ field (a, b) = field a /= field b
 
 -- One rollback ----------------------------------------------------------
 
@@ -655,15 +674,43 @@ counting Hook{hookCount} action = do
     n <- readIORef hookCount
     pure (n, result)
 
--- | Run the read with the write made just before its n-th access.
+{- | Run the read with the write made just before its n-th access. The
+write runs on its own thread and must commit while the read is open: a
+writer made to wait for the reader fails here and does not hang.
+-}
 writingDuring :: Hook -> Int -> IO () -> IO a -> IO a
 writingDuring Hook{hookCount, hookAt} at write action = do
     writeIORef hookCount 0
-    writeIORef hookAt (Just (at, write))
+    writeIORef hookAt (Just (at, bounded))
     result <- action
     left <- readIORef hookAt
     when (isJust left) $ fail "the read never reached the write"
     pure result
+  where
+    bounded =
+        withAsync write $ \writer ->
+            timeout 10000000 (wait writer)
+                >>= maybe
+                    (fail "the write did not commit while the read was open")
+                    pure
+
+{- | The answer is the model's: its point, the outputs of the address with
+proofs that verify, and every identifier as the model has it.
+-}
+answersFrom :: Built -> Model -> [TxId] -> Snapshot -> Expectation
+answersFrom tip model identifiers snapshot = do
+    fmap bpHash (snPoint snapshot) `shouldBe` Just (btHash tip)
+    case snAddress snapshot of
+        Left refusal -> expectationFailure (show refusal)
+        Right (AddressReads top outputs) -> do
+            sort [(poReference o, poBytes o) | o <- outputs]
+                `shouldBe` sort (unspentAt 0 model)
+            map (verifyOutput (addressBytes 0) top) outputs
+                `shouldBe` map (const True) outputs
+    snTransactions snapshot
+        `shouldBe` [ (i, Map.lookup (unTxId i) (mTxs model))
+                   | i <- identifiers
+                   ]
 
 samePoint :: HeaderTemplate -> Spec
 samePoint template = describe "one read while the chain moves" $ do
@@ -682,14 +729,15 @@ samePoint template = describe "one read while the chain moves" $ do
                         mapM_ (runEvent driver . fst) (prBefore chain)
                         action hook store driver
         answer store = readSnapshot store (addressBytes 0) identifiers
+        atTip = answersFrom (prTip chain) (prTipModel chain) identifiers
+        atNext = answersFrom (prNext chain) (prNextModel chain) identifiers
     it
         "same-point-reads: a block committed at any moment of a read is not in its answer"
         $ withHooked
         $ \hook store driver -> do
             (accesses, start) <- counting hook (answer store)
+            atTip start
             accesses `shouldSatisfy` (>= 6)
-            fmap bpHash (snPoint start)
-                `shouldBe` Just (btHash (prTip chain))
             forM_ [1 .. accesses] $ \at -> do
                 during <-
                     writingDuring
@@ -697,11 +745,8 @@ samePoint template = describe "one read while the chain moves" $ do
                         at
                         (followBlock driver (prNext chain))
                         (answer store)
-                during `shouldBe` start
-                later <- answer store
-                fmap bpHash (snPoint later)
-                    `shouldBe` Just (btHash (prNext chain))
-                later `shouldNotBe` start
+                atTip during
+                answer store >>= atNext
                 rollBackTo driver (prTip chain)
     it
         "same-point-reads: a rollback committed at any moment of a read is not in its answer"
@@ -709,6 +754,8 @@ samePoint template = describe "one read while the chain moves" $ do
         $ \hook store driver -> do
             followBlock driver (prNext chain)
             (accesses, start) <- counting hook (answer store)
+            atNext start
+            accesses `shouldSatisfy` (>= 6)
             forM_ [1 .. accesses] $ \at -> do
                 during <-
                     writingDuring
@@ -716,9 +763,8 @@ samePoint template = describe "one read while the chain moves" $ do
                         at
                         (rollBackTo driver (prTip chain))
                         (answer store)
-                during `shouldBe` start
-                later <- answer store
-                later `shouldNotBe` start
+                atNext during
+                answer store >>= atTip
                 followBlock driver (prNext chain)
     it
         "same-point-reads: two separate reads do see the block committed between them"
@@ -759,30 +805,14 @@ proofs template = describe "proofs of the outputs at an address" $ do
     it
         "tampered-proof-fails: a proof does not verify for another address, reference, output or root, and a missing proof or root is refused"
         $ follower
-        $ \store driver -> do
-            AddressReads root outputs <- at 0 store
-            (one, other) <- case outputs of
-                (one : other : _) -> pure (one, other)
-                _ -> fail "the address holds fewer than two outputs"
-            verifyOutput (addressBytes 0) root one `shouldBe` True
-            verifyOutput (addressBytes 1) root one `shouldBe` False
-            verifyOutput
-                (addressBytes 0)
-                root
-                one{poReference = poReference other}
-                `shouldBe` False
-            verifyOutput
-                (addressBytes 0)
-                root
-                one{poBytes = outputAt 0 2000001 Nothing}
-                `shouldBe` False
-            followBlock driver (prNext chain)
-            AddressReads later _ <- at 0 store
-            later `shouldNotBe` root
-            verifyOutput (addressBytes 0) later one `shouldBe` False
-            verifyOutput (addressBytes 0) root one{poProof = Nothing}
-                `shouldBe` False
-            verifyOutput (addressBytes 0) Nothing one `shouldBe` False
+        $ \store _ -> do
+            (top, outputs) <- referenceAnswer (prTipModel chain) 0
+            (later, _) <- referenceAnswer (prNextModel chain) 0
+            later `shouldNotBe` top
+            -- on proofs built from the model alone, then on the answer
+            refusesTampering top later outputs
+            AddressReads answeredTop answered <- at 0 store
+            refusesTampering answeredTop later answered
     it
         "address-proof-verifies: an output whose stored bytes no longer match the tree is an error, not an answer"
         $ follower
@@ -800,6 +830,31 @@ proofs template = describe "proofs of the outputs at an address" $ do
                 Left (_ :: SomeException) -> pure ()
                 Right r ->
                     expectationFailure ("answered " <> show r)
+
+{- | The first output verifies, and stops verifying when any one thing it
+is checked against is changed or missing.
+-}
+refusesTampering
+    :: Maybe Hash -> Maybe Hash -> [ProvenOutput] -> Expectation
+refusesTampering top otherTop = \case
+    (one : other : _) -> do
+        verifyOutput (addressBytes 0) top one `shouldBe` True
+        verifyOutput (addressBytes 1) top one `shouldBe` False
+        verifyOutput
+            (addressBytes 0)
+            top
+            one{poReference = poReference other}
+            `shouldBe` False
+        verifyOutput
+            (addressBytes 0)
+            top
+            one{poBytes = outputAt 0 2000001 Nothing}
+            `shouldBe` False
+        verifyOutput (addressBytes 0) otherTop one `shouldBe` False
+        verifyOutput (addressBytes 0) top one{poProof = Nothing}
+            `shouldBe` False
+        verifyOutput (addressBytes 0) Nothing one `shouldBe` False
+    _ -> expectationFailure "the address holds fewer than two outputs"
 
 -- The index while restoring ---------------------------------------------
 
@@ -839,19 +894,22 @@ indexWhileRestoring template = describe "blocks applied while restoring" $ do
 -- Stored values that cannot be read -------------------------------------
 
 {- | Run a transaction on the transaction columns of a closed store,
-without their codecs.
+without their codecs. They are the families just before the two of the
+rollback records.
 -}
 underStore
     :: FilePath
-    -> (forall cf op. Transaction IO cf Raw op ())
-    -> IO ()
+    -> (forall cf op. Transaction IO cf Raw op a)
+    -> IO a
 underStore directory damage =
     withRocksDBFamilies
         directory
         (embeddedFamilies (fst <$> transactionFamilies))
         $ \db -> do
             let families = RocksDB.columnFamilies db
-                callers = drop (length families - 2) families
+                own = length transactionFamilies
+                callers =
+                    take own (drop (length families - own - 2) families)
             raw <-
                 newRunTransaction
                     (mkRocksDBDatabase db (mkColumns callers rawCodecs))
@@ -866,8 +924,11 @@ decodeFailures template = describe "stored values that cannot be read" $ do
             , (i, _, _) <- btCarried b
             ]
         broken
-            :: String -> (forall cf op. Transaction IO cf Raw op ()) -> Spec
-        broken name damage =
+            :: String
+            -> Raw (KV ByteString ByteString)
+            -> (forall cf op. Transaction IO cf Raw op ())
+            -> Spec
+        broken name column damage =
             it
                 ( "no-absence-from-decode-failure: "
                     <> name
@@ -875,37 +936,44 @@ decodeFailures template = describe "stored values that cannot be read" $ do
                 )
                 $ withSystemTempDirectory "provider-broken"
                 $ \directory -> do
-                    withStoreAt directory $ \store -> do
+                    let readEach store =
+                            forM identifiers $ \i ->
+                                try
+                                    ( readSnapshot
+                                        store
+                                        (addressBytes 0)
+                                        [i]
+                                    )
+                        found =
+                            either
+                                (\(_ :: SomeException) -> Nothing)
+                                (Just . map (isJust . snd) . snTransactions)
+                    whole <- withStoreAt directory $ \store -> do
                         driver <- newDriver (providerChain store)
                         mapM_ (runEvent driver . fst) (prBefore chain)
-                        whole <-
-                            readSnapshot store (addressBytes 0) identifiers
-                        map (isJust . snd) (snTransactions whole)
-                            `shouldBe` (True <$ identifiers)
-                    underStore directory damage
-                    withStoreAt directory $ \store -> do
-                        answered <-
-                            forM identifiers $ \i ->
-                                try (readSnapshot store (addressBytes 0) [i])
-                        let outcomes =
-                                [ either
-                                    (\(_ :: SomeException) -> Nothing)
-                                    (Just . map snd . snTransactions)
-                                    r
-                                | r <- answered
-                                ]
-                        length (filter isNothing outcomes) `shouldBe` 1
-                        sequence_
-                            [ map isJust found `shouldBe` [True]
-                            | Just found <- outcomes
-                            ]
+                        map found <$> readEach store
+                    held <- underStore directory $ do
+                        value <- query column target
+                        damage
+                        pure value
+                    outcomes <-
+                        withStoreAt directory $
+                            fmap (map found) . readEach
+                    -- exactly the damaged identifier fails, the rest
+                    -- are still found
+                    outcomes
+                        `shouldBe` (Nothing : drop 1 (Just [True] <$ identifiers))
+                    -- and before the damage all were found, with the
+                    -- damaged column holding the entry
+                    whole `shouldBe` (Just [True] <$ identifiers)
+                    held `shouldSatisfy` isJust
         -- one identifier among several
         target = BS.concat [unTxId i | i <- take 1 identifiers]
-    broken "a location that cannot be decoded" $
+    broken "a location that cannot be decoded" RawLocation $
         plant RawLocation target (BS.pack [1])
-    broken "a location whose transaction bytes are gone" $
+    broken "a location whose transaction bytes are gone" RawBytes $
         remove RawBytes target
-    broken "transaction bytes whose location is gone" $
+    broken "transaction bytes whose location is gone" RawLocation $
         remove RawLocation target
 
 -- Genesis outputs -------------------------------------------------------
