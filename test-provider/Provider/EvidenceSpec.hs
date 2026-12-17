@@ -308,6 +308,53 @@ spec = do
                             }
                 check changed `shouldBe` Left (EntryRefused 1 RootsDisagree)
         it
+            "refuses a proof whose step counts add up to the bits left only by wrapping around, as malformed and without an error"
+            $ do
+                (root, _, answer) <- fromModel model 0
+                evidence <- only (take 1 (anEvidence answer))
+                entryProof <- only (take 1 (anEntries answer))
+                let Proof rendered = treeProof evidence
+                    proof =
+                        fromMaybe (error "the proof does not read") (parseProof rendered)
+                sibling <- case proofSteps proof of
+                    ProofStep{stepSibling} : _ -> pure stepSibling
+                    [] -> fail "the proof has no step"
+                let bitsLeft = length (proofKey proof) - length (proofRootJump proof)
+                    -- two counts that fill an Int and one that completes the key
+                    -- after the total has wrapped around to the bits left
+                    crafted =
+                        proof
+                            { proofSteps =
+                                [ ProofStep maxBound sibling
+                                , ProofStep maxBound sibling
+                                , ProofStep (bitsLeft + 2) sibling
+                                ]
+                            }
+                    wrapped =
+                        answer
+                            { anEvidence =
+                                at
+                                    0
+                                    (\e -> e{treeProof = Proof (renderProof crafted)})
+                                    (anEvidence answer)
+                            }
+                    OutputEntry input (Output bytes) = entryProof
+                -- the control: the same proof as served is accepted
+                checkAgainst root answer `shouldBe` Right ()
+                check wrapped `shouldBe` Left (EntryRefused 0 MalformedProof)
+                checkAgainst root wrapped
+                    `shouldBe` Left (EntryRefused 0 MalformedProof)
+                let Address address = anAddress answer
+                verifyOutput
+                    address
+                    (Just (Hash root))
+                    ( ProvenOutput
+                        (referenceOfInput input)
+                        bytes
+                        (Just (renderProof crafted))
+                    )
+                    `shouldBe` False
+        it
             "refuses a witness that is missing, longer, shorter, reordered, of another kind, malformed or with unlike partner roots"
             $ do
                 (_, _, answer) <- fromModel model 0
