@@ -12,21 +12,12 @@ raise an error and never read as a transaction that is not there.
 module Provider.TransactionsSpec (spec) where
 
 import Control.Exception (SomeException, try)
-import Control.Monad (forM_, unless)
+import Control.Monad (forM_)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
-import Data.ByteString.Base16 qualified as Base16
-import Data.ByteString.Char8 qualified as BC
 import Data.List (nub)
-import Data.Maybe (fromMaybe, isJust, isNothing)
-import Data.Word (Word64)
-import Lockness.Services.Archive.Extract (extractBlockFacts)
-import Lockness.Services.Archive.Node (decodeBlock)
-import Lockness.Services.Archive.Types
-    ( BlockFacts
-    , BlockPoint (..)
-    , TxId (..)
-    )
+import Data.Maybe (isJust, isNothing)
+import Lockness.Services.Archive.Types (TxId (..))
 import Lockness.Services.Provider.TransactionColumns
     ( TransactionInverse (..)
     )
@@ -40,9 +31,6 @@ import Provider.Fixtures
 import Provider.Harness
 import Provider.Model
 import Provider.Wire
-import System.Directory (doesFileExist)
-import System.Environment (lookupEnv)
-import System.FilePath ((</>))
 import Test.Hspec
 import Test.QuickCheck
     ( Property
