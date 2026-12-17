@@ -44,6 +44,7 @@ module Lockness.Services.Provider.Trees
     , tipPoint
     , addressReads
     , verifyOutput
+    , coversKey
     ) where
 
 import CSMT.Hashes
@@ -55,6 +56,7 @@ import CSMT.Interface (FromKV (..))
 import CSMT.MTS (Ops (..))
 import CSMT.Proof.Insertion
     ( InclusionProof (..)
+    , ProofStep (..)
     , verifyInclusionProof
     )
 import Cardano.Node.Client.Types (Block)
@@ -132,6 +134,7 @@ import Data.ByteString.Short (fromShort)
 import Data.Dependent.Map (DMap)
 import Data.Functor ((<&>))
 import Data.GADT.Compare (GCompare)
+import Data.List (isPrefixOf)
 import Data.Maybe (isJust)
 import Data.Word (Word64)
 import Database.KV.Cursor (Entry (..), lastEntry)
@@ -421,6 +424,19 @@ addressReads address = do
             pure output
         pure (AddressReads top outputs)
 
+{- | Do the steps of the proof take every bit of the key after the jump of
+the root, each at least one, and no bit more? The tree library folds
+the proof over the key it carries, drops the jump of the root without
+comparing it, ignores bits no step takes and stops with an error on a
+step that consumes no bit. A proof that fails this is refused before it
+is folded, so the path the root is computed from is the whole key.
+-}
+coversKey :: InclusionProof Hash -> Bool
+coversKey InclusionProof{proofKey, proofSteps, proofRootJump} =
+    all ((>= 1) . stepConsumed) proofSteps
+        && sum (map stepConsumed proofSteps)
+            == length proofKey - length proofRootJump
+
 {- | Does the proof show that this output, with these bytes, is in the
 tree of the given root, under this address? A missing root or proof
 shows nothing.
@@ -431,9 +447,11 @@ verifyOutput address root ProvenOutput{poReference, poBytes, poProof} =
         ( Just trusted
             , Just proof@InclusionProof{proofKey, proofValue}
             ) ->
-                proofKey
-                    == hashAddressKey address
-                        <> view isoK (BL.fromStrict poReference)
+                coversKey proof
+                    && proofRootJump proof `isPrefixOf` proofKey
+                    && proofKey
+                        == hashAddressKey address
+                            <> view isoK (BL.fromStrict poReference)
                     && proofValue == fromV (BL.fromStrict poBytes)
                     && verifyInclusionProof hashing trusted proof
         _ -> False

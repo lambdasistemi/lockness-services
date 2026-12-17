@@ -25,7 +25,6 @@ import CSMT.Hashes (Hash (..), parseProof)
 import CSMT.Interface (FromKV (..))
 import CSMT.Proof.Insertion
     ( InclusionProof (..)
-    , ProofStep (..)
     , computeRootHash
     )
 import Cardano.UTxOCSMT.Application.Database.Implementation.Transaction
@@ -36,10 +35,11 @@ import Cardano.UTxOCSMT.Application.Run.Config
     , hashAddressKey
     )
 import Control.Lens (view)
-import Control.Monad (zipWithM)
+import Control.Monad (foldM)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
+import Data.List (isPrefixOf)
 import Data.List.NonEmpty (NonEmpty)
 import Data.List.NonEmpty qualified as NE
 import Lockness.Seam.Objects
@@ -51,6 +51,7 @@ import Lockness.Seam.Objects
     , TreeEvidenceKind (..)
     )
 import Lockness.Services.Provider.Material (referenceOfInput)
+import Lockness.Services.Provider.Trees (coversKey)
 
 -- | Why an answer's evidence is refused.
 data EvidenceFault
@@ -102,22 +103,10 @@ verifyOutputs address entries witness = case (entries, witness) of
         | otherwise -> do
             let list = NE.toList proofs
                 firstPartner = treePartnerRoot (NE.head proofs)
-            roots <-
-                zipWithM
-                    (entry address firstPartner)
-                    [0 ..]
-                    (zip entries list)
-            case roots of
-                first : others -> case lookupDisagreeing first others of
-                    Just index ->
-                        Left (EntryRefused (index + 1) RootsDisagree)
-                    Nothing -> pure (Just first)
-                [] -> pure Nothing
-  where
-    lookupDisagreeing first others =
-        case [i | (i, root) <- zip [0 ..] others, root /= first] of
-            i : _ -> Just i
-            [] -> Nothing
+            foldM
+                (agreeing address firstPartner)
+                Nothing
+                (zip [0 ..] (zip entries list))
 
 -- | The same, and the root must be the accepted one.
 verifyOutputsAgainst
@@ -132,6 +121,23 @@ verifyOutputsAgainst accepted address entries witness =
         Just root
             | root == accepted -> pure ()
             | otherwise -> Left (RootNotAccepted accepted root)
+
+{- | The next entry, in entry order: it must be well formed and must compute
+the root the entries before it computed, so the first entry that fails is
+the one named.
+-}
+agreeing
+    :: Address
+    -> ByteString
+    -> Maybe ByteString
+    -> (Int, (OutputEntry, TreeEvidence))
+    -> Either EvidenceFault (Maybe ByteString)
+agreeing address firstPartner earlier (index, pair) = do
+    root <- entry address firstPartner index pair
+    case earlier of
+        Just first
+            | first /= root -> Left (EntryRefused index RootsDisagree)
+        _ -> pure (Just root)
 
 -- | One entry against its proof: the root it computes.
 entry
@@ -149,13 +155,14 @@ entry (Address address) firstPartner index (OutputEntry input (Output bytes), ev
         check (treePartnerRoot evidence == firstPartner) PartnersDisagree
         let Proof rendered = treeProof evidence
         proof <- maybe (Left MalformedProof) pure (parseProof rendered)
-        check (foldable proof) MalformedProof
+        check (coversKey proof) MalformedProof
         check
             ( proofKey proof
                 == hashAddressKey address
                     <> view isoK (BL.fromStrict (referenceOfInput input))
             )
             KeyMismatch
+        check (proofRootJump proof `isPrefixOf` proofKey proof) KeyMismatch
         check (proofValue proof == fromV (BL.fromStrict bytes)) ValueMismatch
         let Hash root = computeRootHash hashing proof
         pure root
@@ -163,17 +170,3 @@ entry (Address address) firstPartner index (OutputEntry input (Output bytes), ev
     CSMTContext{fromKV = FromKV{isoK, fromV}, hashing} = context
     check holds fault = if holds then Right () else Left fault
     first f = either (Left . f) Right
-
-{- | Can the tree library fold the proof? Its fold stops with an error on
-a step that consumes no bit of the key or finds no bit left, so a proof
-that would do that is refused before it is folded.
--}
-foldable :: InclusionProof Hash -> Bool
-foldable InclusionProof{proofKey, proofSteps, proofRootJump} =
-    go (length proofKey - length proofRootJump) proofSteps
-  where
-    go _ [] = True
-    go remaining (ProofStep{stepConsumed} : rest) =
-        stepConsumed >= 1
-            && remaining >= 1
-            && go (remaining - stepConsumed) rest
