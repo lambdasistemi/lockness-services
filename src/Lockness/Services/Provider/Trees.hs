@@ -46,8 +46,17 @@ module Lockness.Services.Provider.Trees
     , verifyOutput
     ) where
 
-import CSMT.Hashes (Hash (..))
+import CSMT.Hashes
+    ( Hash (..)
+    , generateInclusionProof
+    , parseProof
+    )
+import CSMT.Interface (FromKV (..))
 import CSMT.MTS (Ops (..))
+import CSMT.Proof.Insertion
+    ( InclusionProof (..)
+    , verifyInclusionProof
+    )
 import Cardano.Node.Client.Types (Block)
 import Cardano.UTxOCSMT.Application.Database.Embed
     ( EmbeddedBlock (..)
@@ -70,7 +79,7 @@ import Cardano.UTxOCSMT.Application.Database.Implementation.AssetTree
     ( AssetTreeOps (..)
     )
 import Cardano.UTxOCSMT.Application.Database.Implementation.Columns
-    ( Columns
+    ( Columns (..)
     )
 import Cardano.UTxOCSMT.Application.Database.Implementation.Query
     ( getBaseCheckpoint
@@ -80,8 +89,11 @@ import Cardano.UTxOCSMT.Application.Database.Implementation.RollbackPoint
     ( Meta
     )
 import Cardano.UTxOCSMT.Application.Database.Implementation.Transaction
-    ( CSMTOps (..)
+    ( CSMTContext (..)
+    , CSMTOps (..)
     , kvCommonToCSMTOps
+    , queryByAddress
+    , queryMerkleRoot
     )
 import Cardano.UTxOCSMT.Application.Database.Interface
     ( Operation (..)
@@ -93,6 +105,7 @@ import Cardano.UTxOCSMT.Application.Run.Config
     , context
     , decodePoint
     , encodePoint
+    , hashAddressKey
     , prisms
     , slotHash
     , withRocksDBFamilies
@@ -107,8 +120,10 @@ import Cardano.UTxOCSMT.Bootstrap.Genesis
     )
 import Cardano.UTxOCSMT.Ouroboros.Types (Point)
 import ChainFollower.Backend (Init)
-import Control.Lens (Prism', iso)
-import Control.Monad (forM_, unless)
+import ChainFollower.Rollbacks.Types (RollbackPoint (..))
+import Control.Lens (Prism', iso, view)
+import Control.Monad (forM, forM_, unless)
+import Control.Monad.Trans.Class (lift)
 import Control.Tracer (nullTracer)
 import Data.ByteString (ByteString)
 import Data.ByteString.Lazy (LazyByteString)
@@ -119,13 +134,15 @@ import Data.Functor ((<&>))
 import Data.GADT.Compare (GCompare)
 import Data.Maybe (isJust)
 import Data.Word (Word64)
+import Database.KV.Cursor (Entry (..), lastEntry)
 import Database.KV.Transaction
     ( Codecs
     , Transaction
+    , iterating
     , mapColumns
     )
 import Database.RocksDB (BatchOp, ColumnFamily)
-import Lockness.Services.Archive.Types (BlockPoint)
+import Lockness.Services.Archive.Types (BlockPoint (..))
 import Ouroboros.Consensus.Block
     ( ChainHash (..)
     , getHeader
@@ -136,6 +153,7 @@ import Ouroboros.Consensus.HardFork.Combinator.AcrossEras
     )
 import Ouroboros.Network.Block qualified as Network
 import Ouroboros.Network.Point (WithOrigin (..))
+import Ouroboros.Network.Point qualified as Point
 
 -- | The columns of a store: the trees' and the caller's.
 type TreesColumns ext inv =
@@ -351,19 +369,73 @@ data AddressTreeNotBuilt = AddressTreeNotBuilt
     deriving stock (Eq, Show)
 
 -- | The point of the last block the transaction's snapshot holds.
-tipPoint :: TreesTx ext inv (Maybe BlockPoint)
-tipPoint = pure Nothing
+tipPoint :: (GCompare ext) => TreesTx ext inv (Maybe BlockPoint)
+tipPoint =
+    embeddedTip <&> \case
+        Just
+            ( Value
+                    (Network.Point (At (Point.Block slot (OneEraHash hash))))
+                ) ->
+                Just
+                    (BlockPoint (Network.unSlotNo slot) (fromShort hash))
+        _ -> Nothing
+
+{- | Has the address tree been built? Restoring leaves the tree behind
+and records no inverse; a followed block, the first of which builds the
+tree, records one.
+-}
+addressTreeBuilt :: (GCompare ext) => TreesTx ext inv Bool
+addressTreeBuilt =
+    iterating EmbeddedRollbacks lastEntry <&> \case
+        Just Entry{entryValue = RollbackPoint{rpInverses = _ : _}} -> True
+        _ -> False
 
 {- | The outputs at an address (raw address bytes), each with a proof the
-provider has checked against the root of the same snapshot.
+provider has checked against the root of the same snapshot. An output
+whose proof does not verify fails the read.
 -}
 addressReads
-    :: ByteString
+    :: (GCompare ext)
+    => ByteString
     -> TreesTx ext inv (Either AddressTreeNotBuilt AddressReads)
-addressReads _ = pure (Right (AddressReads Nothing []))
+addressReads address = do
+    built <- addressTreeBuilt
+    if built
+        then Right <$> mapColumns InUtxo proven
+        else pure (Left AddressTreeNotBuilt)
+  where
+    CSMTContext{fromKV, hashing} = context
+    proven = do
+        top <- queryMerkleRoot hashing
+        found <- queryByAddress fromKV (hashAddressKey address)
+        outputs <- forM found $ \(reference, bytes) -> do
+            proof <-
+                generateInclusionProof fromKV KVCol CSMTCol reference
+            let output =
+                    ProvenOutput
+                        (BL.toStrict reference)
+                        (BL.toStrict bytes)
+                        (snd <$> proof)
+            unless (verifyOutput address top output) $
+                lift (fail "an output at the address has no valid proof")
+            pure output
+        pure (AddressReads top outputs)
 
 {- | Does the proof show that this output, with these bytes, is in the
-tree of the given root, under this address?
+tree of the given root, under this address? A missing root or proof
+shows nothing.
 -}
 verifyOutput :: ByteString -> Maybe Hash -> ProvenOutput -> Bool
-verifyOutput _ _ _ = True
+verifyOutput address root ProvenOutput{poReference, poBytes, poProof} =
+    case (root, parseProof =<< poProof) of
+        ( Just trusted
+            , Just proof@InclusionProof{proofKey, proofValue}
+            ) ->
+                proofKey
+                    == hashAddressKey address
+                        <> view isoK (BL.fromStrict poReference)
+                    && proofValue == fromV (BL.fromStrict poBytes)
+                    && verifyInclusionProof hashing trusted proof
+        _ -> False
+  where
+    CSMTContext{fromKV = FromKV{isoK, fromV}, hashing} = context

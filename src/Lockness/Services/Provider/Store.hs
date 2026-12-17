@@ -20,9 +20,9 @@ module Lockness.Services.Provider.Store
     , readSnapshot
     ) where
 
-import CSMT.Hashes (Hash)
 import Cardano.UTxOCSMT.Application.Database.Embed
-    ( EmbeddedStore (..)
+    ( EmbeddedColumns (..)
+    , EmbeddedStore (..)
     )
 import Cardano.UTxOCSMT.Application.Run.Config (assetTreeOps)
 import ChainFollower.Backend
@@ -30,8 +30,9 @@ import ChainFollower.Backend
     , Init (..)
     , Restoring (..)
     )
+import Control.Monad (forM)
 import Data.ByteString (ByteString)
-import Database.KV.Transaction (Transaction)
+import Database.KV.Transaction (Transaction, mapColumns)
 import Database.RocksDB (BatchOp, ColumnFamily)
 import Lockness.Services.Archive.Extract (extractBlockFacts)
 import Lockness.Services.Archive.Types
@@ -50,14 +51,17 @@ import Lockness.Services.Provider.TransactionColumns
 import Lockness.Services.Provider.Transactions
     ( TransactionEntry
     , applyTransactions
+    , transactionById
     , undoTransactions
     )
 import Lockness.Services.Provider.Trees
-    ( AddressReads (..)
+    ( AddressReads
     , AddressTreeNotBuilt
     , CallerColumns (..)
     , TreesStore
     , TreesTx
+    , addressReads
+    , tipPoint
     , treesBackend
     , withTreesStore
     )
@@ -131,12 +135,17 @@ data Snapshot = Snapshot
 the given identifiers, as one transaction.
 -}
 snapshotAt :: ByteString -> [TxId] -> ProviderTx Snapshot
-snapshotAt _ ids =
+snapshotAt address ids = do
+    point <- tipPoint
+    outputs <- addressReads address
+    entries <- forM ids $ \identifier ->
+        (identifier,)
+            <$> mapColumns InCaller (transactionById identifier)
     pure
         Snapshot
-            { snPoint = Nothing
-            , snAddress = Right (AddressReads (Nothing :: Maybe Hash) [])
-            , snTransactions = [(i, Nothing) | i <- ids]
+            { snPoint = point
+            , snAddress = outputs
+            , snTransactions = entries
             }
 
 -- | 'snapshotAt' against one snapshot of the store.
