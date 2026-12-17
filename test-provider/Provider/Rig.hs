@@ -14,6 +14,7 @@ module Provider.Rig
     , otherNet
     , withRig
     , withRigHooked
+    , withRigOn
 
       -- * Requests
     , addressQuery
@@ -59,6 +60,8 @@ data Rig = Rig
     { rgStore :: ProviderStore
     , rgProvider :: Provider
     , rgDriver :: Driver
+    , rgNetwork :: Network
+    -- ^ the network the provider was made for
     , rgClock :: IORef Word64
     -- ^ the seconds the provider's cursor reads
     }
@@ -74,17 +77,22 @@ withRig action = newHook >>= \hook -> withRigHooked hook action
 
 -- | A rig whose database runs the hook's action before an access.
 withRigHooked :: Hook -> (Rig -> IO a) -> IO a
-withRigHooked hook action =
+withRigHooked = withRigOn net
+
+-- | A rig made for a network, whose database runs the hook's action before an access.
+withRigOn :: Network -> Hook -> (Rig -> IO a) -> IO a
+withRigOn network hook action =
     withSystemTempDirectory "provider-backend" $ \directory ->
         withTreesStore providerColumns (hooked hook) directory $ \store -> do
             clock <- newIORef 1000
-            backend <- newBackend net (readIORef clock) store
+            backend <- newBackend network (readIORef clock) store
             driver <- newDriver (providerChain (backendStore backend))
             action
                 Rig
                     { rgStore = store
                     , rgProvider = backendProvider backend
                     , rgDriver = driver
+                    , rgNetwork = network
                     , rgClock = clock
                     }
 
@@ -99,19 +107,25 @@ readOutputs
     -> OutputQuery
     -> IO (Either Refusal OutputsAnswer)
 readOutputs rig at query =
-    providerOutputs (rgProvider rig) (OutputsRequest net at query)
+    providerOutputs
+        (rgProvider rig)
+        (OutputsRequest (rgNetwork rig) at query)
 
 -- | A transactions request on the rig's network.
 transactionsOf
     :: Rig -> NonEmpty TxId -> IO (Either Refusal TransactionsAnswer)
 transactionsOf rig ids =
-    providerTransactions (rgProvider rig) (TransactionsRequest net ids)
+    providerTransactions
+        (rgProvider rig)
+        (TransactionsRequest (rgNetwork rig) ids)
 
 -- | A lineage request on the rig's network.
 lineageOf
     :: Rig -> TxInput -> [TxId] -> IO (Either Refusal LineageAnswer)
 lineageOf rig from frontier =
-    providerLineage (rgProvider rig) (LineageRequest net from frontier)
+    providerLineage
+        (rgProvider rig)
+        (LineageRequest (rgNetwork rig) from frontier)
 
 -- | A block point as the seam names it.
 chainPoint :: Archive.BlockPoint -> ChainPoint

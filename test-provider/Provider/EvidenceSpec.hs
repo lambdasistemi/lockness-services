@@ -10,7 +10,7 @@ accepted everything would fail the cases that change one thing.
 -}
 module Provider.EvidenceSpec (spec) where
 
-import CSMT.Hashes (Hash (..))
+import CSMT.Hashes (Hash (..), parseProof)
 import Control.Monad (forM_)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -102,18 +102,26 @@ spec = do
             (_, _, answer) <- fromModel model 0
             check answer{anAddress = Address (addressBytes 1)}
                 `shouldBe` Left (EntryRefused 0 KeyMismatch)
-        it "refuses an entry whose input was changed, at that entry" $ do
-            (root, _, answer) <- fromModel model 0
-            let changed =
-                    answer
-                        { anEntries =
-                            at
-                                1
-                                (\(OutputEntry (TxInput t i) o) -> OutputEntry (TxInput t (i + 1)) o)
-                                (anEntries answer)
-                        }
-            check changed `shouldBe` Left (EntryRefused 1 KeyMismatch)
-            checkAgainst root changed `shouldBe` Left (EntryRefused 1 KeyMismatch)
+        it
+            "refuses an entry whose input was changed in its transaction identifier alone, or in its index alone, at that entry"
+            $ do
+                (root, _, answer) <- fromModel model 0
+                let changing f =
+                        answer
+                            { anEntries =
+                                at
+                                    1
+                                    (\(OutputEntry input o) -> OutputEntry (f input) o)
+                                    (anEntries answer)
+                            }
+                    otherIdentifier (TxInput (TxId t) i) =
+                        TxInput (TxId (BS.map (+ 1) (BS.take 1 t) <> BS.drop 1 t)) i
+                    otherIndex (TxInput t i) = TxInput t (i + 1)
+                forM_ [otherIdentifier, otherIndex] $ \f -> do
+                    anEntries (changing f) `shouldNotBe` anEntries answer
+                    check (changing f) `shouldBe` Left (EntryRefused 1 KeyMismatch)
+                    checkAgainst root (changing f)
+                        `shouldBe` Left (EntryRefused 1 KeyMismatch)
         it "refuses an entry whose output bytes were changed, at that entry" $ do
             (root, _, answer) <- fromModel model 0
             let flipLast (Output b) =
@@ -154,18 +162,43 @@ spec = do
                             }
                 BS.length original `shouldSatisfy` (> 32)
                 checkAgainst root answer `shouldBe` Right ()
-                forM_ [0 .. BS.length original - 1] $ \n ->
+                -- a byte that changes nothing the proof says (another way to
+                -- write the same proof) is the same proof; every other byte
+                -- is refused, and nearly every byte is of the second kind
+                let positions = [0 .. BS.length original - 1]
+                    flipped n = case anEvidence (flipAt n) of
+                        _ : changed : _ -> let Proof p = treeProof changed in parseProof p
+                        _ -> Nothing
+                    changesProof n = flipped n /= parseProof original
+                forM_ (filter changesProof positions) $ \n ->
                     (n, checkAgainst root (flipAt n) /= Right ()) `shouldBe` (n, True)
+                length (filter changesProof positions)
+                    `shouldSatisfy` (>= (BS.length original * 9) `div` 10)
         it
             "refuses a proof of an entry that computes a root the others do not, without any accepted root"
             $ do
                 (_, _, answer) <- fromModel model 0
-                (_, _, stranger) <- fromModel other 0
-                let mixed =
+                (rootOfOther, _, stranger) <- fromModel other 0
+                -- the same output, key and value, proved in another tree: the
+                -- kind, the partner root and the proof's form are the answer's own
+                let foreignProof = treeProof (anEvidence stranger !! 1)
+                    mixed =
                         answer
                             { anEvidence =
-                                at 1 (const (anEvidence stranger !! 1)) (anEvidence answer)
+                                at
+                                    1
+                                    (\e -> e{treeProof = foreignProof})
+                                    (anEvidence answer)
                             }
+                    alone =
+                        answer
+                            { anEntries = [anEntries answer !! 1]
+                            , anEvidence = [anEvidence mixed !! 1]
+                            }
+                -- the entries of both are the same, so only the roots differ
+                anEntries stranger `shouldBe` anEntries answer
+                foreignProof `shouldNotBe` treeProof (anEvidence answer !! 1)
+                check alone `shouldBe` Right (Just rootOfOther)
                 check mixed `shouldBe` Left (EntryRefused 1 RootsDisagree)
         it
             "refuses a witness that is missing, longer, shorter, reordered, of another kind, malformed or with unlike partner roots"

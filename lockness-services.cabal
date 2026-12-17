@@ -181,6 +181,7 @@ test-suite devnet-tests
     , haskell-lockness
     , lockness-services
     , microlens
+    , mts:csmt
     , ouroboros-consensus
     , ouroboros-network:api
     , temporary

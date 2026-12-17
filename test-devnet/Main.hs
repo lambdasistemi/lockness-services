@@ -13,6 +13,7 @@ PATH, as in that library.
 -}
 module Main (main) where
 
+import CSMT.Hashes (Hash (..), parseProof)
 import Cardano.Chain.Slotting (EpochSlots (..))
 import Cardano.Crypto.DSIGN
     ( Ed25519DSIGN
@@ -82,8 +83,9 @@ import Cardano.Node.Client.Submitter
 import Cardano.Node.Client.Types (Block)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (withAsync)
-import Control.Monad (when, (>=>))
+import Control.Monad (forM_, when, (>=>))
 import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Short qualified as SBS
 import Data.IORef
@@ -473,9 +475,9 @@ answeredAt address snapshot expected =
             map (verifyOutput address root) outputs
                 `shouldBe` map (const True) expected
 
--- | The network the provider serves: the magic of the devnet.
+-- | The network the provider serves, which is not the devnet's magic: the seam's network is the provider's own name for it.
 servedNetwork :: Seam.Network
-servedNetwork = Seam.Network 42
+servedNetwork = Seam.Network 7
 
 -- The unique token ----------------------------------------------------
 
@@ -635,41 +637,79 @@ submitOne socket tx = do
             Rejected reason ->
                 fail ("the node rejected a transaction: " <> show reason)
 
--- | Wait until the provider serves the transaction.
-untilServed :: Seam.Provider -> Seam.TxId -> IO ()
-untilServed provider identifier =
+-- | Wait until the reader is served the transaction. A refusal is no reason to wait.
+untilServed :: Reader.Reader p -> Seam.TxId -> IO ()
+untilServed reader identifier =
     timeout (60 * seconds) go
         >>= maybe (fail "within a minute a transaction was not served") pure
   where
-    go = do
-        answer <-
-            Seam.providerTransactions
-                provider
-                (Seam.TransactionsRequest servedNetwork (identifier :| []))
-        case answer of
-            Right served
-                | [Seam.TransactionFound _] <-
-                    NE.toList (Seam.answerValue served) ->
-                    pure ()
-            _ -> threadDelay 20000 >> go
+    go =
+        Reader.transactions reader (identifier :| []) >>= \case
+            Right served -> case NE.toList (Seam.answerValue served) of
+                [Seam.TransactionFound _] -> pure ()
+                [Seam.TransactionNotFound] -> threadDelay 20000 >> go
+                other -> fail ("one transaction asked, answered " <> show (length other))
+            Left refusal -> fail ("the reader was refused: " <> show refusal)
+
+{- | What the token's holders hold after each transaction of the path,
+written here: the address of the holder and the lovelace that travels
+with exactly one token. The path above is not read for it.
+-}
+heldAfterEach :: [(SignKeyDSIGN Ed25519DSIGN, Integer)]
+heldAfterEach =
+    [ (holderOne, 20000000)
+    , (holderTwo, 19000000)
+    , (holderThree, 18000000)
+    ]
+
+-- | The output a holder has after a transaction, with a token of quantity one.
+expectedOutput :: SignKeyDSIGN Ed25519DSIGN -> Integer -> ByteString
+expectedOutput holder lovelace =
+    encoded
+        ( mkBasicTxOut
+            (enterpriseAddr (keyHashFromSignKey holder))
+            ( MaryValue
+                (Coin lovelace)
+                (MultiAsset (Map.singleton tokenPolicy (Map.singleton tokenName 1)))
+            )
+            :: TxOut ConwayEra
+        )
+
+-- | The address of the last holder.
+lastHolderAddress :: ByteString
+lastHolderAddress =
+    serialiseAddr (enterpriseAddr (keyHashFromSignKey holderThree))
+
+{- | Every way to change one byte of the proof that leaves a proof that
+still reads.
+-}
+changedProofs :: Seam.TreeEvidence -> [Seam.TreeEvidence]
+changedProofs evidence =
+    [ evidence{Seam.treeProof = Seam.Proof changed}
+    | n <- [0 .. BS.length original - 1]
+    , let changed =
+            BS.take n original
+                <> BS.singleton (BS.index original n + 1)
+                <> BS.drop (n + 1) original
+    , Just _ <- [parseProof changed]
+    ]
+  where
+    Seam.Proof original = Seam.treeProof evidence
 
 {- | A token minted once and passed through two more holders is read back
-through the seam's reader: the last address at a held point, with proofs
-that verify, and the whole path from the last output to the mint, every
-transaction of it fetched from the provider.
+through the seam's reader, which is also how everything that is waited
+for is read: the last address at a held point, with proofs that verify
+against a root accepted apart from them, and the whole path from the
+last output to the mint, every transaction of it fetched from the
+provider. What is expected comes from what was submitted and from the
+holders written above, never from the path that was walked.
 -}
 walksTokenToMint :: (FilePath, ProviderStore, Seam.Provider) -> IO ()
 walksTokenToMint (socket, store, provider) = do
     seen <- newIORef (Nothing, Nothing)
     _ <- reach socket store seen 1
     path <- tokenPath <$> genesisFunds socket
-    mapM_
-        ( \link -> submitOne socket (lkTx link) >> untilServed provider (lkId link)
-        )
-        path
-    final <- case reverse path of
-        link : _ -> pure link
-        [] -> fail "the path is empty"
+    submitted <- newIORef []
     asked <- newIORef []
     let counted =
             provider
@@ -687,6 +727,11 @@ walksTokenToMint (socket, store, provider) = do
             servedNetwork
             counted
             $ \reader -> do
+                forM_ path $ \link -> do
+                    submitOne socket (lkTx link)
+                    modifyIORef' submitted (<> [lkId link])
+                    untilServed reader (lkId link)
+                ids <- readIORef submitted
                 let named attempts = do
                         held <- Reader.points reader
                         point <- case held of
@@ -703,7 +748,7 @@ walksTokenToMint (socket, store, provider) = do
                                 reader
                                 (Reader.atPoint point)
                                 ( Seam.QueryAddress
-                                    (Seam.Address (lkAddress final))
+                                    (Seam.Address lastHolderAddress)
                                 )
                         case answer of
                             Right got ->
@@ -728,35 +773,54 @@ walksTokenToMint (socket, store, provider) = do
                     walkUniqueToken
                         reader
                         seamToken
-                        (FromOutput (lkInput final))
+                        (FromOutput (Seam.TxInput (last' ids) 0))
                         []
-                pure (read', walked)
-    ((point, at, entries, witness), walked) <-
+                pure (ids, read', walked)
+    (ids, (point, at, entries, witness), walked) <-
         either (fail . show) pure outcome
+    -- the path was submitted whole: the mint and two transfers
+    length ids `shouldBe` 3
+    let created =
+            [ Seam.OutputEntry (Seam.TxInput i 0) (Seam.Output (expectedOutput h l))
+            | (i, (h, l)) <- zip ids heldAfterEach
+            ]
     at `shouldBe` Seam.AtPoint point
-    entries
-        `shouldBe` [ Seam.OutputEntry
-                        (lkInput final)
-                        (Seam.Output (lkOutput final))
-                   ]
-    let address = Seam.Address (lkAddress final)
-    case verifyOutputs address entries witness of
-        Right (Just root) ->
-            verifyOutputsAgainst root address entries witness
+    entries `shouldBe` [last' created]
+    let address = Seam.Address lastHolderAddress
+    -- the root is accepted apart from the proofs: the store's own, read
+    -- once everything is served, and no block has changed it since
+    held <- readSnapshot store lastHolderAddress []
+    accepted <- case snAddress held of
+        Right (AddressReads (Just (Hash root)) _) -> pure root
+        _ -> fail "the store holds no address root"
+    case witness of
+        Just evidence -> do
+            verifyOutputsAgainst accepted address entries witness
                 `shouldBe` Right ()
-        other -> expectationFailure (show other)
+            verifyOutputs address entries witness
+                `shouldBe` Right (Just accepted)
+            -- one changed proof, still well formed, is refused
+            let changed = concatMap changedProofs (NE.toList evidence)
+            changed `shouldSatisfy` (not . null)
+            forM_ changed $ \one ->
+                verifyOutputsAgainst
+                    accepted
+                    address
+                    entries
+                    (Just (one :| []))
+                    `shouldSatisfy` (/= Right ())
+        Nothing -> expectationFailure "outputs without a witness"
     case walked of
         Right WalkAnswer{walkEnd, walkSteps} -> do
             walkEnd `shouldBe` NoIntersection
-            map stepTransaction walkSteps `shouldBe` map lkId path
-            map stepCreated walkSteps
-                `shouldBe` [ Just
-                            ( Seam.OutputEntry
-                                (lkInput link)
-                                (Seam.Output (lkOutput link))
-                            )
-                           | link <- path
-                           ]
+            map stepTransaction walkSteps `shouldBe` ids
+            map stepCreated walkSteps `shouldBe` map Just created
+            -- the mint spent no token, each transfer the output before it
+            map stepSpent walkSteps `shouldBe` Nothing : map Just (take 2 created)
         Left refusal -> expectationFailure (show refusal)
     requested <- readIORef asked
-    map lkId path `shouldSatisfy` all (`elem` requested)
+    ids `shouldSatisfy` all (`elem` requested)
+  where
+    last' xs = case reverse xs of
+        x : _ -> x
+        [] -> error "walksTokenToMint: nothing was submitted"

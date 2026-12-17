@@ -17,10 +17,15 @@ import Cardano.UTxOCSMT.Application.Database.Embed
     )
 import Control.Monad (forM_, void)
 import Data.ByteString qualified as BS
+import Data.Either (isLeft)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
 import Database.KV.Transaction (mapColumns)
 import Lockness.Seam.Objects
+import Lockness.Services.Provider.Material
+    ( outputSlices
+    , splitTransaction
+    )
 import Lockness.Services.Provider.Store (ProviderStore)
 import Lockness.Services.Provider.Transactions (applyTransactions)
 import Provider.Fixtures
@@ -75,9 +80,59 @@ spec = describe "transactions of real blocks, Byron to Conway" $ do
                             TransactionFound m ->
                                 let TransactionBody b = txBody m in blake2b b `shouldBe` i
                             TransactionNotFound -> pure ()
-    it
-        "some body of the fixtures is written with a length-less map or array, which a decoder writes again with its length"
-        $ length
-            [ () | c <- everyone, BS.take 1 (cdBody c) `elem` [BS.singleton 0xbf, BS.singleton 0x9f]
-            ]
-            `shouldSatisfy` (>= 1)
+    describe
+        "a transaction written in ways the ledger would write otherwise"
+        $ do
+            -- an output with a position written in more bytes than it needs, a
+            -- map of one entry, and an output of a map with no length
+            let outputOne = BS.pack [0x82, 0x41, 0xaa, 0x18, 0x05]
+                outputTwo = BS.pack [0xa1, 0x01, 0x02]
+                returned = BS.pack [0x82, 0x00, 0x00]
+                body =
+                    BS.concat
+                        [ BS.pack [0xbf, 0x01, 0x9f]
+                        , outputOne
+                        , outputTwo
+                        , BS.pack [0xff, 0x02, 0x1a, 0x00, 0x00, 0x00, 0x05]
+                        , BS.pack [0x10]
+                        , returned
+                        , BS.pack [0xff]
+                        ]
+                witnesses = BS.pack [0xb9, 0x00, 0x00]
+                transaction flag auxiliary =
+                    BS.concat
+                        [ BS.pack [0x84]
+                        , body
+                        , witnesses
+                        , BS.pack [flag]
+                        , auxiliary
+                        ]
+            it "is cut at the bytes it has, nothing decoded and written again" $ do
+                splitTransaction True (transaction 0xf5 (BS.pack [0xf6]))
+                    `shouldBe` Right
+                        ( TxMaterial
+                            (TransactionBody body)
+                            (WitnessSet witnesses)
+                            Nothing
+                            True
+                        )
+                let auxiliary = BS.pack [0x82, 0x01, 0x18, 0x02]
+                splitTransaction False (transaction 0xf5 auxiliary)
+                    `shouldBe` Right
+                        ( TxMaterial
+                            (TransactionBody body)
+                            (WitnessSet witnesses)
+                            (Just (AuxiliaryData auxiliary))
+                            False
+                        )
+                splitTransaction True (BS.pack [0x80])
+                    `shouldSatisfy` isLeft
+                splitTransaction True (BS.take 20 (transaction 0xf5 (BS.pack [0xf6])))
+                    `shouldSatisfy` isLeft
+            it
+                "has its outputs found in a body with no lengths, the returned collateral after the outputs"
+                $ do
+                    outputSlices body
+                        `shouldBe` Right [(0, outputOne), (1, outputTwo), (2, returned)]
+                    outputSlices (BS.pack [0xa0]) `shouldBe` Right []
+                    outputSlices (BS.pack [0x01]) `shouldSatisfy` isLeft

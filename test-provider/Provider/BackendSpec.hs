@@ -13,9 +13,15 @@ the provider as a terminal would.
 module Provider.BackendSpec (spec) where
 
 import CSMT.Hashes (Hash (..))
+import Cardano.UTxOCSMT.Application.Database.Embed
+    ( EmbeddedColumns (..)
+    , EmbeddedStore (..)
+    )
 import Control.Exception (Exception, SomeException, throwIO, try)
 import Control.Monad (forM_, unless, void, when)
+import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.ByteString.Lazy qualified as BL
 import Data.IORef
     ( modifyIORef'
     , newIORef
@@ -27,7 +33,10 @@ import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Word (Word64)
+import Database.KV.Transaction (delete, mapColumns)
 import Lockness.Seam.Capability
     ( andEvidence
     , evidencePayload
@@ -51,7 +60,16 @@ import Lockness.Services.Provider.Evidence
     ( verifyOutputs
     , verifyOutputsAgainst
     )
+import Lockness.Services.Provider.Store (Snapshot (..), readSnapshot)
+import Lockness.Services.Provider.TransactionColumns
+    ( TransactionCols (..)
+    )
 import Lockness.Services.Provider.Transactions (TransactionEntry (..))
+import Lockness.Services.Provider.Trees
+    ( AddressReads (..)
+    , ProvenOutput (..)
+    , seedGenesis
+    )
 import Provider.Blocks
 import Provider.Cbor (arrayItems)
 import Provider.Chain
@@ -79,6 +97,10 @@ spec = do
     refusals template
     profileAndCursor template
     transactionsAndLineage template
+    blockBytes template
+    batchesWhileTheChainMoves template
+    brokenColumnPairs template
+    anotherNetwork template
     readerOverTheProvider template
 
 -- Generated chains ------------------------------------------------------
@@ -89,6 +111,7 @@ data Invariant
     | AnswerNamesItsPoint
     | UnavailableUntilFollowing
     | NoAssetRootRefuses
+    | ProofsAsStore
     | TransactionsAsChain
     | ArchivePosition
     deriving stock (Eq, Show, Enum, Bounded)
@@ -104,6 +127,7 @@ data Tally = Tally
     , tNoAssetRoot :: Int
     , tFound :: Int
     , tAbsent :: Int
+    , tProofs :: Int
     }
 
 nonVacuity :: HeaderTemplate -> Expectation
@@ -121,6 +145,7 @@ nonVacuity template = do
                 , ("answers refused for want of an asset root", 5, tNoAssetRoot)
                 , ("transactions found", 200, tFound)
                 , ("transactions not found", 100, tAbsent)
+                , ("proofs compared with the store's own", 150, tProofs)
                 ]
             , total f < wanted
             ]
@@ -158,6 +183,9 @@ corpusCases template =
                 "outputs that need evidence are refused as unavailable while the asset tree has no root"
                 NoAssetRootRefuses
             holds
+                "every proof served is the very proof the store holds for that output, byte for byte"
+                ProofsAsStore
+            holds
                 "transactions come back one for each identifier asked, in the order asked, as the chain carries them, and an unknown identifier is not found"
                 TransactionsAsChain
             holds
@@ -175,7 +203,7 @@ runScriptOn
 runScriptOn template (index, script) = withRig $ \rig -> do
     rollBackToOrigin (rgDriver rig)
     found <- newIORef []
-    tally <- newIORef (Tally 0 0 0 0 0 0 0)
+    tally <- newIORef (Tally 0 0 0 0 0 0 0 0)
     let Expanded events ids = expand template emptyModel script
     outcome <- try $ forM_ (zip [1 :: Int ..] events) $ \(n, (event, model)) -> do
         runEvent (rgDriver rig) event
@@ -300,6 +328,27 @@ checkAddresses rig report count following model = do
                                     (named <> "a partner root is not the chain's asset root")
                             unless (length evidence == length entries) $
                                 report EvidenceVerifies (named <> "not one proof for each output")
+                            held <- readSnapshot (rgStore rig) (addressBytes a) []
+                            case snAddress held of
+                                Left _ ->
+                                    report ProofsAsStore (named <> "the store holds no address tree")
+                                Right AddressReads{arOutputs} ->
+                                    do
+                                        count (\t -> t{tProofs = tProofs t + length arOutputs})
+                                        unless
+                                            ( sort
+                                                [ (inputOfReference (poReference o), poProof o)
+                                                | o <- arOutputs
+                                                ]
+                                                == sort
+                                                    [ (input, Just proof)
+                                                    | (OutputEntry input _, TreeEvidence{treeProof = Proof proof}) <-
+                                                        zip entries (NE.toList evidence)
+                                                    ]
+                                            )
+                                            $ report
+                                                ProofsAsStore
+                                                (named <> "a proof differs from the store's own")
 
 checkTransactions
     :: Rig -> Report -> Count -> [Archive.TxId] -> Model -> IO ()
@@ -791,8 +840,19 @@ profileAndCursor template = describe "profile, served network and the held point
             case answerValue answer of
                 [one] -> pure one
                 other -> fail ("held points: " <> show other)
+        -- where the three answers say they were bound
+        boundAt rig = do
+            profile <- providerProfile (rgProvider rig) (ProfileRequest net)
+            served <-
+                providerServedNetwork (rgProvider rig) (ServedNetworkRequest net)
+            held' <- pointsOf rig
+            pure
+                ( fmap answerAt profile
+                , fmap answerAt served
+                , fmap answerAt held'
+                )
     it
-        "the profile binds points, lists address membership alone and walks no lineage, and names the tip"
+        "the profile binds points, lists address membership alone and walks no lineage"
         $ withRig
         $ \rig -> do
             answer <- providerProfile (rgProvider rig) (ProfileRequest net)
@@ -805,7 +865,6 @@ profileAndCursor template = describe "profile, served network and the held point
                         }
                     )
             fmap answerNetwork answer `shouldBe` Right net
-            fmap answerAt answer `shouldBe` Right AtTip
     it
         "the served network is the one the provider was made for, and the answer says so"
         $ withRig
@@ -818,10 +877,29 @@ profileAndCursor template = describe "profile, served network and the held point
         withRig $ \rig -> do
             answer <- pointsOf rig
             fmap answerValue answer `shouldBe` Right []
+            fmap answerNetwork answer `shouldBe` Right net
     it
-        "the held point is the store's tip, once, and its next move is one block at about twenty seconds"
+        "the profile, the served network and the held point each state the point the store is at, and the tip before it holds any block"
+        $ withRig
+        $ \rig -> do
+            boundAt rig `shouldReturn` (Right AtTip, Right AtTip, Right AtTip)
+            mapM_ (runEvent (rgDriver rig) . fst) (prBefore chain)
+            let at b = Right (AtPoint (tipPoint b))
+            boundAt rig
+                `shouldReturn` (at (prTip chain), at (prTip chain), at (prTip chain))
+            followBlock (rgDriver rig) (prNext chain)
+            boundAt rig
+                `shouldReturn` (at (prNext chain), at (prNext chain), at (prNext chain))
+            rollBackTo (rgDriver rig) (prTip chain)
+            boundAt rig
+                `shouldReturn` (at (prTip chain), at (prTip chain), at (prTip chain))
+    it
+        "the held point is the store's tip, once, its answer names the network and the point, and its next move is one block at about twenty seconds"
         $ withChain
         $ \rig -> do
+            answer <- pointsOf rig >>= answered
+            answerNetwork answer `shouldBe` net
+            answerAt answer `shouldBe` AtPoint (tipPoint (prTip chain))
             one <- held rig
             heldPoint one `shouldBe` tipPoint (prTip chain)
             heldNextMove one `shouldBe` NextMove 1 20
@@ -829,22 +907,17 @@ profileAndCursor template = describe "profile, served network and the held point
         "the seconds since the point moved count from the last block applied or rolled back, and nothing else resets them"
         $ withChain
         $ \rig -> do
+            -- the oracle: the clock now, less the clock at the last write that succeeded
+            lastMoved <- readIORef (rgClock rig) >>= newIORef
             let at = writeIORef (rgClock rig)
-            at 2000
-            followBlock (rgDriver rig) (prNext chain)
-            at 2007
-            heldSinceMoved <$> held rig `shouldReturn` 7
-            -- reads do not move it
-            _ <- readOutputs rig AtTip (addressQuery 0)
-            _ <- transactionsOf rig (TxId (BS.replicate 32 1) :| [])
-            at 2011
-            heldSinceMoved <$> held rig `shouldReturn` 11
-            -- a rollback does
-            rollBackTo (rgDriver rig) (prTip chain)
-            at 2015
-            heldSinceMoved <$> held rig `shouldReturn` 4
-            -- a write that fails does not
-            let tip = prTip chain
+                succeeding t write = at t >> write >> writeIORef lastMoved t
+                age = do
+                    now <- readIORef (rgClock rig)
+                    since <- readIORef lastMoved
+                    seen <- heldSinceMoved <$> held rig
+                    seen `shouldBe` now - since
+                    pure seen
+                tip = prTip chain
                 (orphan, _) =
                     nextBlock
                         template
@@ -854,13 +927,25 @@ profileAndCursor template = describe "profile, served network and the held point
                         200000
                         []
                         (prTipModel chain)
-            followBlock (rgDriver rig) orphan
-            at 2020
-            heldSinceMoved <$> held rig `shouldReturn` 0
+            first <-
+                succeeding 2000 (followBlock (rgDriver rig) (prNext chain))
+                    >> at 2007
+                    >> age
+            -- reads do not move it
+            _ <- readOutputs rig AtTip (addressQuery 0)
+            _ <- transactionsOf rig (TxId (BS.replicate 32 1) :| [])
+            second <- at 2011 >> age
+            -- a rollback does
+            succeeding 2011 (rollBackTo (rgDriver rig) (prTip chain))
+            third <- at 2015 >> age
+            -- a block applied does
+            succeeding 2020 (followBlock (rgDriver rig) orphan)
+            fourth <- age
+            -- a write that fails does not
             at 2024
             rollBackTo (rgDriver rig) (prTip chain) `shouldThrow` anyException
-            at 2030
-            heldSinceMoved <$> held rig `shouldReturn` 10
+            fifth <- at 2030 >> age
+            [first, second, third, fourth, fifth] `shouldBe` [7, 11, 4, 0, 10]
 
 -- Transactions and lineage ----------------------------------------------
 
@@ -948,6 +1033,374 @@ transactionsAndLineage template = describe "transactions and lineage" $ do
                         either (const False) ((== LineageNotFound) . answerValue)
                     )
 
+-- Outputs whose bytes are not their block's ------------------------------
+
+{- | The same output with its length written in the longer form a block
+may carry: a ledger reads it and writes it again in the shorter form.
+-}
+widen :: ByteString -> ByteString
+widen bytes = case BS.uncons bytes of
+    Just (h, rest)
+        | h >= 0x80 && h < 0x98 -> BS.pack [0x98, h - 0x80] <> rest
+        | h >= 0xa0 && h < 0xb8 -> BS.pack [0xb8, h - 0xa0] <> rest
+    _ ->
+        error "widen: an output starts with the length of an array or a map"
+
+hexText :: ByteString -> Text
+hexText = T.pack . concatMap digits . BS.unpack
+  where
+    digits w = [digit (w `div` 16), digit (w `mod` 16)]
+    digit n = "0123456789abcdef" !! fromIntegral n
+
+-- | The input a refusal must name, as the reason writes it.
+inputNamed :: ByteString -> Word64 -> Text
+inputNamed identifier index = hexText identifier <> "#" <> T.pack (show index)
+
+unavailableWith :: Either Refusal a -> Maybe Text
+unavailableWith = \case
+    Left (RefuseUnavailable (UnavailableRefusal reason)) -> Just reason
+    _ -> Nothing
+
+blockBytes :: HeaderTemplate -> Spec
+blockBytes template =
+    describe
+        "an output is served only as the block that created it carries it"
+        $ do
+            let plain = outputAt 0 2000000 Nothing
+                written = outputAt 0 4000000 Nothing
+                widened = widen written
+                elsewhere = outputAt 1 3000000 Nothing
+                body fee spent outs =
+                    Body
+                        { bdInputs = spent
+                        , bdOutputs = outs
+                        , bdFee = fee
+                        , bdValid = True
+                        , bdCollateral = []
+                        , bdCollateralReturn = Nothing
+                        }
+                mixed = body 1 [] [plain, widened, elsewhere]
+                mixedId = builtTransactionId mixed
+                first = buildBlock template 0 1 Nothing [mixed]
+                spendsWidened =
+                    body 2 [referenceBytes mixedId 1] [outputAt 1 1000000 Nothing]
+                second =
+                    buildBlock template 1 2 (Just (btHash first)) [spendsWidened]
+                tipOf b = chainPoint (Archive.BlockPoint (btSlot b) (btHash b))
+                input = TxInput (TxId mixedId)
+            it
+                "an output the ledger would write shorter than its block does is stored as the shorter bytes, so the two differ"
+                $ withRig
+                $ \rig -> do
+                    widened `shouldNotBe` written
+                    followBlock (rgDriver rig) first
+                    held <- snAddress <$> readSnapshot (rgStore rig) (addressBytes 0) []
+                    case held of
+                        Right AddressReads{arOutputs} ->
+                            sort [(poReference o, poBytes o) | o <- arOutputs]
+                                `shouldBe` sort
+                                    [ (referenceBytes mixedId 0, plain)
+                                    , (referenceBytes mixedId 1, written)
+                                    ]
+                        Left refusal -> expectationFailure (show refusal)
+            it
+                "an address holding such an output is refused whole as unavailable, naming that output alone: no output is dropped and the stored bytes are not served"
+                $ withRig
+                $ \rig -> do
+                    followBlock (rgDriver rig) first
+                    forM_ [AtTip, AtPoint (tipOf first)] $ \at -> do
+                        answer <- readOutputs rig at (addressQuery 0)
+                        case unavailableWith answer of
+                            Just reason -> do
+                                reason `shouldSatisfy` T.isInfixOf (inputNamed mixedId 1)
+                                reason `shouldNotSatisfy` T.isInfixOf (inputNamed mixedId 0)
+                            Nothing -> expectationFailure (show answer)
+            it
+                "an address whose outputs are all the block's own is answered with the block's bytes, beside the refused one"
+                $ withRig
+                $ \rig -> do
+                    followBlock (rgDriver rig) first
+                    got <- readOutputs rig AtTip (addressQuery 1) >>= answered
+                    answerValue got
+                        `shouldBe` [OutputEntry (input 2) (Output elsewhere)]
+                    verifyOutputs
+                        (Address (addressBytes 1))
+                        (answerValue got)
+                        (answerWitness got)
+                        `shouldSatisfy` either (const False) isJust
+            it
+                "the address is answered again, with the bytes of the block, once the output that differed is spent"
+                $ withRig
+                $ \rig -> do
+                    followBlock (rgDriver rig) first
+                    followBlock (rgDriver rig) second
+                    got <- readOutputs rig AtTip (addressQuery 0) >>= answered
+                    answerValue got `shouldBe` [OutputEntry (input 0) (Output plain)]
+                    verifyOutputs
+                        (Address (addressBytes 0))
+                        (answerValue got)
+                        (answerWitness got)
+                        `shouldSatisfy` either (const False) isJust
+            describe "an output no transaction of the index created" $ do
+                let genesisId = blake2b "genesis"
+                    genesisOutput = outputAt 0 1000000 Nothing
+                    seeds =
+                        [
+                            ( BL.fromStrict (referenceBytes genesisId 0)
+                            , BL.fromStrict genesisOutput
+                            )
+                        ]
+                    own = body 1 [] [plain]
+                    ownId = builtTransactionId own
+                    opening = buildBlock template 0 1 Nothing [own]
+                    spendsSeed = body 2 [referenceBytes genesisId 0] [elsewhere]
+                    closing =
+                        buildBlock template 1 2 (Just (btHash opening)) [spendsSeed]
+                it
+                    "an address holding a genesis output beside an output of a block is refused whole, naming the genesis output and dropping neither"
+                    $ withRig
+                    $ \rig -> do
+                        seedGenesis (rgStore rig) seeds
+                        followBlock (rgDriver rig) opening
+                        answer <- readOutputs rig AtTip (addressQuery 0)
+                        case unavailableWith answer of
+                            Just reason -> do
+                                reason `shouldSatisfy` T.isInfixOf (inputNamed genesisId 0)
+                                reason `shouldNotSatisfy` T.isInfixOf (inputNamed ownId 0)
+                            Nothing -> expectationFailure (show answer)
+                it
+                    "the address is answered with the output of the block alone once a block spends the genesis output"
+                    $ withRig
+                    $ \rig -> do
+                        seedGenesis (rgStore rig) seeds
+                        followBlock (rgDriver rig) opening
+                        followBlock (rgDriver rig) closing
+                        got <- readOutputs rig AtTip (addressQuery 0) >>= answered
+                        answerValue got
+                            `shouldBe` [OutputEntry (TxInput (TxId ownId) 0) (Output plain)]
+                        verifyOutputs
+                            (Address (addressBytes 0))
+                            (answerValue got)
+                            (answerWitness got)
+                            `shouldSatisfy` either (const False) isJust
+
+-- Transactions and the held point while the chain moves -------------------
+
+batchesWhileTheChainMoves :: HeaderTemplate -> Spec
+batchesWhileTheChainMoves template =
+    describe
+        "one read of a batch of transactions, or of the held point, while the chain moves"
+        $ do
+            let chain = prepared template
+                start rig = mapM_ (runEvent (rgDriver rig) . fst) (prBefore chain)
+                withHookedRig action = do
+                    hook <- newHook
+                    withRigHooked hook $ \rig -> start rig >> action hook rig
+                carried b = [TxId i | (i, _, _) <- btCarried b]
+                earlier =
+                    [ TxId i
+                    | (Applied _ b, _) <- prBefore chain
+                    , (i, _, _) <- btCarried b
+                    ]
+                batch =
+                    NE.fromList
+                        ( carried (prNext chain)
+                            <> reverse earlier
+                            <> [TxId (blake2b "never carried")]
+                        )
+                ask rig = transactionsOf rig batch
+                found = \case
+                    TransactionFound _ -> True
+                    TransactionNotFound -> False
+                foundIn = map found . NE.toList . answerValue
+                tipPointOf b = chainPoint (Archive.BlockPoint (btSlot b) (btHash b))
+            it
+                "a block committed at any moment of a read is not in its answer, which is wholly the answer at the start: the same position, the same results"
+                $ withHookedRig
+                $ \hook rig -> do
+                    (accesses, first) <- counting hook (ask rig)
+                    atStart <- answered first
+                    answerAt atStart `shouldBe` AtPoint (tipPointOf (prTip chain))
+                    foundIn atStart
+                        `shouldBe` ( replicate (length (carried (prNext chain))) False
+                                        <> replicate (length earlier) True
+                                        <> [False]
+                                   )
+                    accesses `shouldSatisfy` (>= NE.length batch)
+                    forM_ [1 .. accesses] $ \at -> do
+                        during <-
+                            writingDuring
+                                hook
+                                at
+                                (followBlock (rgDriver rig) (prNext chain))
+                                (ask rig)
+                        during `shouldBe` Right atStart
+                        moved <- ask rig >>= answered
+                        answerAt moved `shouldBe` AtPoint (tipPointOf (prNext chain))
+                        foundIn moved
+                            `shouldBe` ( replicate (length (carried (prNext chain))) True
+                                            <> replicate (length earlier) True
+                                            <> [False]
+                                       )
+                        rollBackTo (rgDriver rig) (prTip chain)
+            it
+                "a rollback committed at any moment of a read is not in its answer either"
+                $ withHookedRig
+                $ \hook rig -> do
+                    followBlock (rgDriver rig) (prNext chain)
+                    (accesses, first) <- counting hook (ask rig)
+                    atStart <- answered first
+                    answerAt atStart `shouldBe` AtPoint (tipPointOf (prNext chain))
+                    accesses `shouldSatisfy` (>= NE.length batch)
+                    forM_ [1 .. accesses] $ \at -> do
+                        during <-
+                            writingDuring
+                                hook
+                                at
+                                (rollBackTo (rgDriver rig) (prTip chain))
+                                (ask rig)
+                        during `shouldBe` Right atStart
+                        followBlock (rgDriver rig) (prNext chain)
+            it
+                "the held point and the seconds since it moved are of one moment: a block committed at any moment of the read gives the point and age before it, or after it, never one of each"
+                $ do
+                    -- one rig for each moment, since a write moves the age
+                    hook <- newHook
+                    accesses <- withRigHooked hook $ \rig -> do
+                        start rig
+                        writeIORef (rgClock rig) 1050
+                        fst
+                            <$> counting hook (providerPoints (rgProvider rig) (PointsRequest net))
+                    accesses `shouldSatisfy` (>= 1)
+                    forM_ [1 .. accesses] $ \at -> do
+                        hooked' <- newHook
+                        withRigHooked hooked' $ \rig -> do
+                            start rig
+                            writeIORef (rgClock rig) 1050
+                            during <-
+                                writingDuring
+                                    hooked'
+                                    at
+                                    (followBlock (rgDriver rig) (prNext chain))
+                                    (providerPoints (rgProvider rig) (PointsRequest net))
+                            got <- answered during
+                            let seen = [(heldPoint p, heldSinceMoved p) | p <- answerValue got]
+                            -- the clock reads 1050 throughout; the chain was applied at 1000
+                            seen
+                                `shouldSatisfy` ( `elem`
+                                                    [[(tipPointOf (prTip chain), 50)], [(tipPointOf (prNext chain), 0)]]
+                                                )
+                            case seen of
+                                [(point, _)] -> answerAt got `shouldBe` AtPoint point
+                                _ -> expectationFailure (show seen)
+
+-- Transactions whose two halves do not agree -----------------------------
+
+brokenColumnPairs :: HeaderTemplate -> Spec
+brokenColumnPairs template =
+    describe "a transaction whose location and bytes do not agree" $ do
+        let chain = prepared template
+            identifiers =
+                [ i
+                | (Applied _ b, _) <- prBefore chain
+                , (i, _, _) <- btCarried b
+                ]
+            withChain action = withRig $ \rig -> do
+                mapM_ (runEvent (rgDriver rig) . fst) (prBefore chain)
+                action rig
+            batch = NE.fromList (TxId <$> identifiers)
+            removeBytes rig i =
+                void $
+                    storeWrite
+                        (rgStore rig)
+                        (mapColumns InCaller (delete BytesCol (Archive.TxId i)))
+            removeLocation rig i =
+                void $
+                    storeWrite
+                        (rgStore rig)
+                        (mapColumns InCaller (delete LocationCol (Archive.TxId i)))
+            refused = maybe False (not . T.null) . unavailableWith
+            allFound = either (const False) (all isFoundResult . NE.toList . answerValue)
+            isFoundResult = \case TransactionFound _ -> True; TransactionNotFound -> False
+        it "the transactions of the chain are all found before any is damaged" $
+            withChain $ \rig -> do
+                length identifiers `shouldSatisfy` (>= 3)
+                transactionsOf rig batch >>= (`shouldSatisfy` allFound)
+        forM_
+            [ ("only the location is held", removeBytes)
+            , ("only the bytes are held", removeLocation)
+            ]
+            $ \(what, damage) ->
+                it
+                    ( "a batch holding a transaction of which "
+                        <> what
+                        <> ", at any place of the batch, is refused as unavailable and neither answered as not found nor cut to a prefix"
+                    )
+                    $ forM_ (zip [0 :: Int ..] identifiers)
+                    $ \(place, broken) -> withChain $ \rig -> do
+                        damage rig broken
+                        answer <- transactionsOf rig batch
+                        (place, refused answer) `shouldBe` (place, True)
+                        -- the transaction alone, and the lineage of its output, say the same
+                        transactionsOf rig (TxId broken :| [])
+                            >>= (`shouldSatisfy` refused)
+                        lineageOf rig (TxInput (TxId broken) 0) []
+                            >>= (`shouldSatisfy` refused)
+                        -- the others are served, alone and together
+                        forM_ (filter (/= broken) identifiers) $ \other ->
+                            transactionsOf rig (TxId other :| [])
+                                >>= (`shouldSatisfy` allFound)
+                        transactionsOf
+                            rig
+                            (NE.fromList (TxId <$> filter (/= broken) identifiers))
+                            >>= (`shouldSatisfy` allFound)
+
+-- A provider made for another network -------------------------------------
+
+anotherNetwork :: HeaderTemplate -> Spec
+anotherNetwork template =
+    describe
+        "a provider made for a network other than the one the rest of the cases use"
+        $ do
+            let chain = prepared template
+                mine = Network 7
+                withMine action = do
+                    hook <- newHook
+                    withRigOn mine hook $ \rig -> do
+                        mapM_ (runEvent (rgDriver rig) . fst) (prBefore chain)
+                        action rig
+            it "serves the network it was made for, and every answer names it" $
+                withMine $ \rig -> do
+                    let provider = rgProvider rig
+                    served <- providerServedNetwork provider (ServedNetworkRequest mine)
+                    fmap answerValue served `shouldBe` Right mine
+                    fmap answerNetwork served `shouldBe` Right mine
+                    profile <- providerProfile provider (ProfileRequest mine)
+                    fmap answerNetwork profile `shouldBe` Right mine
+                    held <- providerPoints provider (PointsRequest mine)
+                    fmap answerNetwork held `shouldBe` Right mine
+                    outputsAnswer <- readOutputs rig AtTip (addressQuery 0) >>= answered
+                    answerNetwork outputsAnswer `shouldBe` mine
+                    answerValue outputsAnswer `shouldSatisfy` (not . null)
+                    transactionsAnswer <-
+                        transactionsOf rig (firstId (prTip chain) :| []) >>= answered
+                    answerNetwork transactionsAnswer `shouldBe` mine
+            it
+                "refuses every operation asked for the network of the other cases, naming both, and none asked for its own"
+                $ withMine
+                $ \rig -> do
+                    forM_ (operations (rgProvider rig) net) $ \(name, ask) -> do
+                        answer <- ask
+                        (name, answer)
+                            `shouldBe` (name, Left (RefuseWrongNetwork (WrongNetworkRefusal net mine)))
+                    forM_ (operations (rgProvider rig) mine) $ \(name, ask) -> do
+                        answer <- ask
+                        (name, isWrongNetwork answer) `shouldBe` (name, False)
+  where
+    isWrongNetwork = \case
+        Left (RefuseWrongNetwork _) -> True
+        _ -> False
+
 -- The reader as a terminal uses the provider -----------------------------
 
 readerOverTheProvider :: HeaderTemplate -> Spec
@@ -995,24 +1448,40 @@ readerOverTheProvider template = describe "the reader over the provider" $ do
                         tipEntries `shouldBe` entries
                 other ->
                     expectationFailure (either show (const "a read was refused") other)
-    it
-        "refuses a provider whose profile lacks a capability the terminal requires, before any other request"
-        $ withChain
-        $ \rig -> do
-            asked <- newIORef (0 :: Int)
-            let weaker =
-                    (rgProvider rig)
-                        { providerProfile = \request -> do
-                            modifyIORef' asked (+ 1)
-                            fmap (\a -> a{answerValue = (answerValue a){profileEvidence = []}})
-                                <$> providerProfile (rgProvider rig) request
-                        , providerOutputs = \r -> modifyIORef' asked (+ 100) >> providerOutputs (rgProvider rig) r
-                        }
-            result <- withProvider required net weaker $ \_ -> pure ()
-            case result of
-                Left (MissingCapabilities _) -> pure ()
-                other -> expectationFailure (show other)
-            readIORef asked `shouldReturn` 1
+    forM_
+        [
+            ( "serve address membership"
+            , \p -> p{profileEvidence = []}
+            , Capability.EvidenceNotDeclared AddressMembership
+            )
+        ,
+            ( "bind points"
+            , \p -> p{profileBindsPoints = False}
+            , Capability.SnapshotNotDeclared
+            )
+        ]
+        $ \(lack, weakening, missing) ->
+            it
+                ( "refuses a provider whose profile does not "
+                    <> lack
+                    <> ", which the terminal requires, naming that capability alone and before any other request"
+                )
+                $ withChain
+                $ \rig -> do
+                    asked <- newIORef (0 :: Int)
+                    let weaker =
+                            (rgProvider rig)
+                                { providerProfile = \request -> do
+                                    modifyIORef' asked (+ 1)
+                                    fmap (\a -> a{answerValue = weakening (answerValue a)})
+                                        <$> providerProfile (rgProvider rig) request
+                                , providerOutputs = \r -> modifyIORef' asked (+ 100) >> providerOutputs (rgProvider rig) r
+                                }
+                    result <- withProvider required net weaker $ \_ -> pure ()
+                    case result of
+                        Left (MissingCapabilities found) -> NE.toList found `shouldBe` [missing]
+                        other -> expectationFailure (show other)
+                    readIORef asked `shouldReturn` 1
     it
         "passes the provider's own refusal of a point the tip has left, naming the point"
         $ withChain
