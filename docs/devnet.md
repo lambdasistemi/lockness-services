@@ -45,9 +45,62 @@ One read answers from one point. The point of the last block, the outputs at an 
 
 The provider answers which block carries a transaction with one point lookup by transaction identifier. The index is two columns in the store. One holds, for each identifier, the block (its slot and header hash), the position in the block and whether the transaction was valid. The other holds the transaction exactly as the block carries it: a copy of the bytes in its own column, a provisional choice, because whether to keep a copy or to read the bytes back from the block is decided by the measurement of [issue 1](https://github.com/lambdasistemi/lockness-services/issues/1) and not here. Applying a block returns what undoes it, so a rollback removes exactly the transactions of that block, and a block without transactions returns an empty undo. A block the follower restores is indexed too and leaves no undo. A lookup that finds nothing says only that no applied block carries the identifier; a stored value that cannot be read is an error and never reads as not found. It is checked on generated chains with rollbacks and on real blocks from Byron to Conway, and the devnet test finds a payment through it.
 
+## What the provider answers
+
+As a terminal that reads a ledger through the seam, I want the provider to answer from its own store, to say what it cannot answer and why, and to give me what I need to check an answer without trusting it.
+
+The provider is built over the store with `newBackend`, given the network it serves and a clock. It answers these requests:
+
+| request | answer |
+|---|---|
+| outputs at an address | every output the address holds, each with its bytes and a proof, and the witness that ties the proofs to one root |
+| transactions by identifier | each transaction exactly as its block carries it, with the block that holds it |
+| lineage of an output | the transaction that created it, or a statement that no applied block created it |
+| profile, served network, held point | what the provider declares, the network it serves, and the point its store is at, with the seconds since that point last moved |
+
+Every other request is refused as not covered, naming the request. A request for another network is refused first, on every request, naming the network asked and the network served. The network is the magic of the chain: the devnet test takes it from the genesis files of the node and the reader names the same one.
+
+### One read, one point
+
+An outputs read is one read of the store. The point, the outputs, the roots and the transactions that created the outputs all come from one snapshot, so what is answered was true together at one point.
+
+- A read at the tip answers from the snapshot and states the point it was at. It is never refused for its point.
+- A read at a named point answers when the tip is that point. It is refused as an unavailable point, naming it, when the tip is another point, or when a block was applied or undone while the read ran. A terminal that wants a named point asks again at the point the answer states; the devnet test asks again up to fifty times.
+- The profile, the served network and the held point state the point the store is at when it holds a block, and state the tip when it holds none. The held point and the seconds since it moved are read together, again when a write ran during the read.
+
+### What is refused, and why
+
+| refusal | when | what it names |
+|---|---|---|
+| not covered | the request is not one the provider serves | the request |
+| wrong network | the network asked is not the one served | both networks |
+| unavailable point | the point named is not the tip, or the tip moved during the read | the point |
+| unavailable | the store cannot be read, no block has been followed yet, the asset tree has no root, or an output cannot be served as its block carries it | a reason |
+
+An output is served only as the block that created it carries it. The follower keeps an output in the form the ledger writes it, which differs from the form in the block when the block wrote a length in a longer form than needed. The provider compares the stored bytes of each output with the bytes of that output inside its creating transaction. When they differ, or when no transaction created the output (an output the genesis files created), the whole address is refused as unavailable and the reason names that output as `<transaction identifier in hex>#<index>`. No output is dropped from an answer and the stored bytes are never served in place of the block's. Closing this needs the follower to keep the bytes of the block; until then such an address is refused.
+
+An address holding outputs while the asset tree has no root is refused as unavailable for want of the root the proofs need. An address that holds nothing is answered empty, with no witness, since it has nothing to prove.
+
+### Checking an answer
+
+Two functions check an outputs answer from the answer and its witness alone, without the store:
+
+- `verifyOutputs` computes the root the proofs lead to and returns it. It shows the answer is consistent with itself.
+- `verifyOutputsAgainst` takes a root accepted apart from the answer and refuses an answer whose root differs.
+
+Both refuse an answer where a proof does not read, where its key is not the address followed by the output reference, where its value is not the leaf of the bytes answered, where the roots of the two trees disagree, or where one output computes another root than the others; the first output that fails is named with the cause. The shape of a proof is checked before a root is computed from it, because the tree library stops with an error on a step that consumes no bit.
+
+## The token walk
+
+The last case of the devnet test mints a token and passes it through two more holders, then reads it back through the seam's reader over the provider. The reader asks the profile first, and the test names the node's network. It then reads the last holder's address at a held point and verifies every proof against a root taken apart from the answer, and walks from the last output back to the mint with transactions fetched from the provider alone. What is expected comes from what the test submitted: the three identifiers, the output each holder created and spent, and a quantity of one. Every well-formed change of one byte in a proof is refused. The walk's requests are counted from the moment the walk starts, so a walk that took its transactions from somewhere else fails.
+
+The time between blocks on the devnet is a tenth of a second. The provider declares one block in about twenty seconds as the time to the next move, which is the figure of the chain it serves, not of the devnet.
+
 ## What it does not show yet
 
 - No block is undone on the devnet in this test; rollbacks are checked on generated chains.
 - The follower starts from the origin of the chain every time; it does not resume, and a store that already holds blocks is refused.
 - The size of the store, the time to build it and the time of an answer are not measured by this test.
-- Nothing answers a request over a network yet: the store is read in process.
+- Nothing answers a request over a network yet: the provider is called in process.
+- The node never undoes a block here, so a read at a named point is shown to be refused only on generated chains.
+- The store root a terminal accepts in the devnet test is the store's own, read once the path is served; it is a comparison on one machine, not a root taken from outside the store.
