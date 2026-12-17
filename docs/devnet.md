@@ -53,29 +53,33 @@ The provider is built over the store with `newBackend`, given the network it ser
 
 | request | answer |
 |---|---|
-| outputs at an address | every output the address holds, each with its bytes and a proof, and the witness that ties the proofs to one root |
-| transactions by identifier | each transaction exactly as its block carries it, with the block that holds it |
-| lineage of an output | the transaction that created it, or a statement that no applied block created it |
-| profile, served network, held point | what the provider declares, the network it serves, and the point its store is at, with the seconds since that point last moved |
+| outputs at an address | every output the address holds, each with its bytes and a proof, and the witness that holds those proofs |
+| transactions by identifier | for each identifier asked, in the order asked: the transaction cut into its parts, or the answer that no applied block carries it. The answer states the archive tip the read was made at; it does not say which block carries a transaction |
+| lineage of an output | the creating transaction cut into its parts, or the answer that no applied block carries it, stating the archive tip |
+| profile, served network, held point | what the provider declares, the network it serves, and the point its store is at with the seconds since that point last moved |
 
-Every other request is refused as not covered, naming the request. A request for another network is refused first, on every request, naming the network asked and the network served. The network is the magic of the chain: the devnet test takes it from the genesis files of the node and the reader names the same one.
+A transaction is served only if the body of the stored bytes hashes to the identifier asked. When it does not, the request is refused as unavailable and the reason names the identifier.
+
+Every other request, and every outputs query that is not an address, is refused as not covered; the refusal carries the name of the operation, which for an outputs query of any other kind is the name of the outputs operation. A request for another network is refused first, on every request, with the network asked and the network served. The network is the magic of the chain: the devnet test takes it from the genesis files of the node and the reader names the same one.
 
 ### One read, one point
 
 An outputs read is one read of the store. The point, the outputs, the roots and the transactions that created the outputs all come from one snapshot, so what is answered was true together at one point.
 
 - A read at the tip answers from the snapshot and states the point it was at. It is never refused for its point.
-- A read at a named point answers when the tip is that point. It is refused as an unavailable point, naming it, when the tip is another point, or when a block was applied or undone while the read ran. A terminal that wants a named point asks again at the point the answer states; the devnet test asks again up to fifty times.
-- The profile, the served network and the held point state the point the store is at when it holds a block, and state the tip when it holds none. The held point and the seconds since it moved are read together, again when a write ran during the read.
+- A read at a named point answers when the tip was that point when the read began and is still that point when it ends. Otherwise it is refused as an unavailable point. A write that leaves the tip where it was, such as a rollback that fails or a seed that is not taken, does not refuse the read.
+- A terminal whose named point was refused asks again from the held point, not at the same point, which would be refused again. The devnet test reads the held point and asks again at it, up to fifty times.
+- The profile, the served network and the held point state the point the store is at when it holds a block, and state the tip when it holds none.
+- The seconds since the held point moved count from the last write that changed the tip: a block applied or a rollback that moved it. The point and its age are read together, and read again when a write ran during the read.
 
 ### What is refused, and why
 
-| refusal | when | what it names |
+| refusal | when | what it carries |
 |---|---|---|
-| not covered | the request is not one the provider serves | the request |
-| wrong network | the network asked is not the one served | both networks |
-| unavailable point | the point named is not the tip, or the tip moved during the read | the point |
-| unavailable | the store cannot be read, no block has been followed yet, the asset tree has no root, or an output cannot be served as its block carries it | a reason |
+| not covered | the request is not one the provider serves | the name of the operation |
+| wrong network | the network asked is not the one served | the network asked and the network served |
+| unavailable point | the point named is not the tip at the start or at the end of the read | the network and the point |
+| unavailable | the store cannot be read, no block has been followed yet, the asset tree has no root, an output cannot be served as its block carries it, or stored bytes are not those of the transaction asked | a reason in words |
 
 An output is served only as the block that created it carries it. The follower keeps an output in the form the ledger writes it, which differs from the form in the block when the block wrote a length in a longer form than needed. The provider compares the stored bytes of each output with the bytes of that output inside its creating transaction. When they differ, or when no transaction created the output (an output the genesis files created), the whole address is refused as unavailable and the reason names that output as `<transaction identifier in hex>#<index>`. No output is dropped from an answer and the stored bytes are never served in place of the block's. Closing this needs the follower to keep the bytes of the block; until then such an address is refused.
 
@@ -85,14 +89,18 @@ An address holding outputs while the asset tree has no root is refused as unavai
 
 Two functions check an outputs answer from the answer and its witness alone, without the store:
 
-- `verifyOutputs` computes the root the proofs lead to and returns it. It shows the answer is consistent with itself.
-- `verifyOutputsAgainst` takes a root accepted apart from the answer and refuses an answer whose root differs.
+- `verifyOutputs` returns the address root the proofs compute, or nothing for an empty answer that has no witness. It shows the answer is consistent with itself.
+- `verifyOutputsAgainst` takes a root accepted apart from the answer and refuses an answer whose computed root is not that root. It refuses an empty answer, which proves nothing.
 
-Both refuse an answer where a proof does not read, where its key is not the address followed by the output reference, where its value is not the leaf of the bytes answered, where the roots of the two trees disagree, or where one output computes another root than the others; the first output that fails is named with the cause. The shape of a proof is checked before a root is computed from it, because the tree library stops with an error on a step that consumes no bit.
+Entries are checked in the order they are answered and the first that fails is named with its cause. Each entry must have a witness of the address kind, a partner root of 32 bytes equal to the partner root of the first entry, a proof that reads, and a proof whose steps take every bit of its key after the jump of the root, with the jump the start of the key. That key must be the address followed by the output reference asked, and its value the leaf of the bytes answered. Each entry must also compute the same address root as the entries before it. A witness whose count differs from the entries, or that is missing, or present for an empty answer, is refused. The two trees have different roots, so the checker compares each across entries and never one with the other.
+
+The check of the path matters: the tree library folds a proof over the key it carries, drops the jump of the root without comparing it and ignores bits no step takes, so a proof of one leaf could be written under another key. A proof is checked before it is folded, which also avoids an error the library raises on a step that takes no bit.
 
 ## The token walk
 
-The last case of the devnet test mints a token and passes it through two more holders, then reads it back through the seam's reader over the provider. The reader asks the profile first, and the test names the node's network. It then reads the last holder's address at a held point and verifies every proof against a root taken apart from the answer, and walks from the last output back to the mint with transactions fetched from the provider alone. What is expected comes from what the test submitted: the three identifiers, the output each holder created and spent, and a quantity of one. Every well-formed change of one byte in a proof is refused. The walk's requests are counted from the moment the walk starts, so a walk that took its transactions from somewhere else fails.
+The last case of the devnet test mints a token and passes it through two more holders, then reads it back through the seam's reader over the provider. The reader asks the profile first, and the test names the node's network. It then reads the last holder's address at a held point and verifies every proof against a root taken apart from the answer, and walks from the last output back to the mint with transactions fetched from the provider alone. What is expected comes from what the test submitted: the three identifiers, the output each holder created and spent, and a quantity of one.
+
+The test also changes the proof of the last holder one byte at a time, by adding one to the byte, and requires every change that reads as a different proof to be refused. A change that leaves the same proof, or that makes a proof that no longer reads, is not part of that claim: the second is refused as malformed and the first is not a change. The walk's requests are counted from the moment the walk starts, so a walk that took its transactions from somewhere else fails.
 
 The time between blocks on the devnet is a tenth of a second. The provider declares one block in about twenty seconds as the time to the next move, which is the figure of the chain it serves, not of the devnet.
 
