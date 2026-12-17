@@ -35,6 +35,14 @@ source-repository-package
   tag: a9a5bc6e43b1b57e2ad43dcb20fa7180fd1f9a1b
   --sha256: 1y5wxmg7nh4ixwcdc2d5hzcy8q9k6lzpah2b8p53mzl2dav5xfiz
 
+-- The Lockness seam in Haskell: the provider interface and the reader
+-- the provider's backend is built for. Its main library only.
+source-repository-package
+  type: git
+  location: https://github.com/lambdasistemi/haskell-lockness
+  tag: e53b1be890f8d980b26065ea82b6a697a9ee9dc5
+  --sha256: 11b5ki5zg2qc7mhyv8av5vsglsl3wb8psppw7almqgl7b9wp7dgl
+
 -- The pins of the engines' own dependencies, at the revisions those
 -- commits build with.
 source-repository-package

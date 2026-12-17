@@ -78,6 +78,7 @@ library
     , dependent-map
     , dependent-sum
     , filepath
+    , haskell-lockness
     , lens
     , microlens
     , mts:csmt
