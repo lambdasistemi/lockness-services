@@ -27,6 +27,12 @@ is answered from its snapshot and never refused for its point.
 module Lockness.Services.Provider.Backend
     ( Backend (..)
     , newBackend
+
+      -- * The window of a write
+    , Window
+    , newWindow
+    , windowOpen
+    , inWindow
     ) where
 
 import CSMT.Hashes (Hash (..))
@@ -107,11 +113,9 @@ newBackend network clock store = do
     start <- clock
     movedAt <- newIORef start
     -- even: no write is running; it changes before and after every write
-    epoch <- newIORef (0 :: Word64)
+    window <- newWindow
     let around :: IO a -> IO a
-        around action = do
-            bump epoch
-            action `finally` bump epoch
+        around = inWindow (pure ()) window
         moved = clock >>= writeIORef movedAt
         -- the instant is noted inside the window, so a read that sees the
         -- window shut sees the block and its instant together
@@ -132,18 +136,44 @@ newBackend network clock store = do
     pure
         Backend
             { backendStore = noted
-            , backendProvider = provider network clock store movedAt epoch
+            , backendProvider = provider network clock store movedAt window
             }
 
-bump :: IORef Word64 -> IO ()
-bump epoch = atomicModifyIORef' epoch (\n -> (n + 1, ()))
+{- | Whether a write is running, as a count that changes when one begins
+and when it ends: odd while a write runs. A read that sees the same even
+count before and after was made with no write running.
+-}
+newtype Window = Window (IORef Word64)
+
+-- | A window with no write running.
+newWindow :: IO Window
+newWindow = Window <$> newIORef 0
+
+-- | The count of the window.
+windowCount :: Window -> IO Word64
+windowCount (Window count) = readIORef count
+
+-- | Is a write running?
+windowOpen :: Window -> IO Bool
+windowOpen window = odd <$> windowCount window
+
+{- | Run an action with the window open. The action given first runs right
+after the window opens, before the write.
+-}
+inWindow :: IO () -> Window -> IO a -> IO a
+inWindow opened (Window count) action = do
+    bump
+    opened
+    action `finally` bump
+  where
+    bump = atomicModifyIORef' count (\n -> (n + 1, ()))
 
 provider
     :: Network
     -> IO Word64
     -> ProviderStore
     -> IORef Word64
-    -> IORef Word64
+    -> Window
     -> Provider
 provider network clock store movedAt epoch =
     Provider
@@ -228,11 +258,11 @@ provider network clock store movedAt epoch =
             pure $
                 unavailable "the tip moved all through the read of the held point"
         stable tries = do
-            before <- readIORef epoch
+            before <- windowCount epoch
             tip <- readStore store tipPoint
             now <- clock
             since <- readIORef movedAt
-            after <- readIORef epoch
+            after <- windowCount epoch
             if not (even before && before == after)
                 then stable (tries - 1)
                 else pure $ case tip of
@@ -291,9 +321,9 @@ provider network clock store movedAt epoch =
                         NotCoveredRefusal OperationOutputs
 
     readAddress at address = do
-        before <- readIORef epoch
+        before <- windowCount epoch
         read' <- readStore store (outputsRead address)
-        after <- readIORef epoch
+        after <- windowCount epoch
         case read' of
             Left refusal -> pure (Left refusal)
             Right (point, built, assetRoot, creators)

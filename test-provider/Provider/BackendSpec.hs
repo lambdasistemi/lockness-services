@@ -17,7 +17,15 @@ import Cardano.UTxOCSMT.Application.Database.Embed
     ( EmbeddedColumns (..)
     , EmbeddedStore (..)
     )
-import Control.Exception (Exception, SomeException, throwIO, try)
+import Control.Concurrent (forkIO, throwTo)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
+import Control.Exception
+    ( AsyncException (ThreadKilled)
+    , Exception
+    , SomeException
+    , throwIO
+    , try
+    )
 import Control.Monad (forM_, unless, void, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -36,7 +44,7 @@ import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Word (Word64)
-import Database.KV.Transaction (delete, mapColumns)
+import Database.KV.Transaction (delete, insert, mapColumns)
 import Lockness.Seam.Capability
     ( andEvidence
     , evidencePayload
@@ -56,6 +64,11 @@ import Lockness.Seam.Reader
     , withProvider
     )
 import Lockness.Services.Archive.Types qualified as Archive
+import Lockness.Services.Provider.Backend
+    ( inWindow
+    , newWindow
+    , windowOpen
+    )
 import Lockness.Services.Provider.Evidence
     ( verifyOutputs
     , verifyOutputsAgainst
@@ -64,7 +77,10 @@ import Lockness.Services.Provider.Store (Snapshot (..), readSnapshot)
 import Lockness.Services.Provider.TransactionColumns
     ( TransactionCols (..)
     )
-import Lockness.Services.Provider.Transactions (TransactionEntry (..))
+import Lockness.Services.Provider.Transactions
+    ( TransactionEntry (..)
+    , transactionById
+    )
 import Lockness.Services.Provider.Trees
     ( AddressReads (..)
     , ProvenOutput (..)
@@ -852,6 +868,60 @@ profileAndCursor template = describe "profile, served network and the held point
                 , fmap answerAt held'
                 )
     it
+        "a rollback that fails and a seed of outputs that are not taken neither retire the held point, for a read of it at any moment, nor restart its age"
+        $ do
+            hook <- newHook
+            withRigHooked hook $ \rig -> do
+                mapM_ (runEvent (rgDriver rig) . fst) (prBefore chain)
+                let tip = tipPoint (prTip chain)
+                    asked = readOutputs rig (AtPoint tip) (addressQuery 0)
+                    failingRollback =
+                        void . try @SomeException $
+                            rollBackTo (rgDriver rig) (prNext chain)
+                    lateSeed =
+                        seedGenesis
+                            (rgNoted rig)
+                            [
+                                ( BL.fromStrict (referenceBytes (blake2b "late") 0)
+                                , BL.fromStrict (outputAt 0 1000000 Nothing)
+                                )
+                            ]
+                (accesses, first) <- counting hook asked
+                _ <- answered first
+                accesses `shouldSatisfy` (>= 6)
+                forM_
+                    [ ("a failed rollback" :: String, failingRollback)
+                    , ("a late seed", lateSeed)
+                    ]
+                    $ \(name, write) -> forM_ [1 .. accesses] $ \at -> do
+                        during <- writingDuring hook at write asked
+                        (name, at, fmap answerAt during)
+                            `shouldBe` (name, at, Right (AtPoint tip))
+                -- and the age of the point goes on from the block
+                writeIORef (rgClock rig) 1005
+                lateSeed
+                writeIORef (rgClock rig) 1010
+                heldSinceMoved <$> held rig `shouldReturn` 10
+    it
+        "a write cancelled at any moment, however soon after it opened its window, leaves the window shut"
+        $ do
+            shutter <- newWindow
+            started <- newEmptyMVar
+            finished <- newEmptyMVar
+            counter <- newIORef (0 :: Int)
+            let busy = forM_ [1 .. 3000000 :: Int] $ \_ -> modifyIORef' counter (+ 1)
+            opening <-
+                forkIO $
+                    try @AsyncException
+                        (inWindow (putMVar started () >> busy) shutter (pure ()))
+                        >>= putMVar finished
+            takeMVar started
+            -- the window is open, and the opening is not over
+            windowOpen shutter `shouldReturn` True
+            throwTo opening ThreadKilled
+            _ <- takeMVar finished
+            windowOpen shutter `shouldReturn` False
+    it
         "the profile binds points, lists address membership alone and walks no lineage"
         $ withRig
         $ \rig -> do
@@ -1359,6 +1429,33 @@ brokenColumnPairs template =
             withChain $ \rig -> do
                 length identifiers `shouldSatisfy` (>= 3)
                 transactionsOf rig batch >>= (`shouldSatisfy` allFound)
+        it
+            "a complete pair of columns that holds the bytes of another transaction is refused as unavailable naming the transaction, in a batch, alone and as the lineage of its output, and the others are served"
+            $ forM_ (zip3 [0 :: Int ..] identifiers (drop 1 (cycle identifiers)))
+            $ \(place, damaged, donor) -> withChain $ \rig -> do
+                held' <-
+                    storeRead
+                        (rgStore rig)
+                        (mapColumns InCaller (transactionById (Archive.TxId donor)))
+                carried <- maybe (fail "the donor is not held") pure held'
+                _ <-
+                    storeWrite
+                        (rgStore rig)
+                        ( mapColumns
+                            InCaller
+                            (insert BytesCol (Archive.TxId damaged) (teBytes carried))
+                        )
+                let namesIt answer =
+                        maybe False (T.isInfixOf (hexText damaged)) (unavailableWith answer)
+                answer <- transactionsOf rig batch
+                (place, namesIt answer) `shouldBe` (place, True)
+                transactionsOf rig (TxId damaged :| [])
+                    >>= (`shouldSatisfy` namesIt)
+                lineageOf rig (TxInput (TxId damaged) 0) []
+                    >>= (`shouldSatisfy` namesIt)
+                forM_ (filter (/= damaged) identifiers) $ \other ->
+                    transactionsOf rig (TxId other :| [])
+                        >>= (`shouldSatisfy` allFound)
         forM_
             [ ("only the location is held", removeBytes)
             , ("only the bytes are held", removeLocation)

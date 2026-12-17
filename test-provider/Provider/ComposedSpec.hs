@@ -55,7 +55,6 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
 import Data.IORef
     ( IORef
-    , atomicModifyIORef'
     , modifyIORef'
     , newIORef
     , readIORef
@@ -65,7 +64,7 @@ import Data.List (sort)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust, isNothing)
-import Database.KV.Database (Database (..), mkColumns)
+import Database.KV.Database (mkColumns)
 import Database.KV.RocksDB (mkRocksDBDatabase)
 import Database.KV.Transaction
     ( KV
@@ -108,7 +107,6 @@ import Provider.Harness
 import Provider.Interleave
 import Provider.Wire (blake2b, bodyOf)
 import System.IO.Temp (withSystemTempDirectory)
-import System.Timeout (timeout)
 import Test.Hspec
 import Test.QuickCheck.Gen (unGen)
 import Test.QuickCheck.Random (mkQCGen)

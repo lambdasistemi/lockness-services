@@ -58,6 +58,8 @@ import System.IO.Temp (withSystemTempDirectory)
 -- | A provider over its own store, the driver that feeds the store, and the clock.
 data Rig = Rig
     { rgStore :: ProviderStore
+    , rgNoted :: ProviderStore
+    -- ^ the store as the follower writes it through the provider: the one that notes the moves of the chain
     , rgProvider :: Provider
     , rgDriver :: Driver
     , rgNetwork :: Network
@@ -90,6 +92,7 @@ withRigOn network hook action =
             action
                 Rig
                     { rgStore = store
+                    , rgNoted = backendStore backend
                     , rgProvider = backendProvider backend
                     , rgDriver = driver
                     , rgNetwork = network
