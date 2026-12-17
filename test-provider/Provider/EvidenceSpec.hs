@@ -11,6 +11,7 @@ accepted everything would fail the cases that change one thing.
 module Provider.EvidenceSpec (spec) where
 
 import CSMT.Hashes (Hash (..), parseProof)
+import CSMT.Proof.Insertion (InclusionProof (..), ProofStep (..))
 import Control.Monad (forM_)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -71,6 +72,21 @@ check Claimed{anAddress, anEntries, anEvidence} =
 checkAgainst :: ByteString -> Claimed -> Either EvidenceFault ()
 checkAgainst root Claimed{anAddress, anEntries, anEvidence} =
     verifyOutputsAgainst root anAddress anEntries (NE.nonEmpty anEvidence)
+
+{- | A proof with each step consuming no more bits than the key has left,
+which is what a step that asks for more is read as.
+-}
+normalised :: InclusionProof Hash -> InclusionProof Hash
+normalised p =
+    p
+        { proofSteps =
+            go (length (proofKey p) - length (proofRootJump p)) (proofSteps p)
+        }
+  where
+    go _ [] = []
+    go left (s : rest) =
+        let taken = min (stepConsumed s) left
+         in s{stepConsumed = taken} : go (left - taken) rest
 
 at :: Int -> (a -> a) -> [a] -> [a]
 at n f xs = [if i == n then f x else x | (i, x) <- zip [0 ..] xs]
@@ -163,13 +179,16 @@ spec = do
                 BS.length original `shouldSatisfy` (> 32)
                 checkAgainst root answer `shouldBe` Right ()
                 -- a byte that changes nothing the proof says (another way to
-                -- write the same proof) is the same proof; every other byte
-                -- is refused, and nearly every byte is of the second kind
+                -- write the same proof, or a step that consumes more bits than
+                -- the key has left, which takes what is left) is the same
+                -- proof; every other byte is refused, and nearly every byte
+                -- is of the second kind
                 let positions = [0 .. BS.length original - 1]
                     flipped n = case anEvidence (flipAt n) of
-                        _ : changed : _ -> let Proof p = treeProof changed in parseProof p
+                        _ : changed : _ ->
+                            let Proof p = treeProof changed in normalised <$> parseProof p
                         _ -> Nothing
-                    changesProof n = flipped n /= parseProof original
+                    changesProof n = flipped n /= (normalised <$> parseProof original)
                 forM_ (filter changesProof positions) $ \n ->
                     (n, checkAgainst root (flipAt n) /= Right ()) `shouldBe` (n, True)
                 length (filter changesProof positions)
