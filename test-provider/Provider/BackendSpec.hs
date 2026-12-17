@@ -93,6 +93,7 @@ import Provider.Driver
 import Provider.Interleave
 import Provider.Rig
 import Provider.Wire (blake2b)
+import System.Timeout (timeout)
 import Test.Hspec
 import Test.QuickCheck.Gen (unGen)
 import Test.QuickCheck.Random (mkQCGen)
@@ -919,8 +920,67 @@ profileAndCursor template = describe "profile, served network and the held point
             -- the window is open, and the opening is not over
             windowOpen shutter `shouldReturn` True
             throwTo opening ThreadKilled
-            _ <- takeMVar finished
+            timeout 10000000 (takeMVar finished)
+                `shouldReturn` Just (Left ThreadKilled)
             windowOpen shutter `shouldReturn` False
+    it
+        "a read at the held point is refused when the point was left during the read, and when it was left and held again, at any moment of the read"
+        $ do
+            hook <- newHook
+            withRigHooked hook $ \rig -> do
+                mapM_ (runEvent (rgDriver rig) . fst) (prBefore chain)
+                let tip = tipPoint (prTip chain)
+                    asked = readOutputs rig (AtPoint tip) (addressQuery 0)
+                    leave = followBlock (rgDriver rig) (prNext chain)
+                    hold = rollBackTo (rgDriver rig) (prTip chain)
+                    refusedPoint = \case
+                        Left (RefuseUnavailablePoint _) -> True
+                        _ -> False
+                (accesses, _) <- counting hook asked
+                accesses `shouldSatisfy` (>= 6)
+                forM_
+                    [ ("left" :: String, leave, hold)
+                    , ("left and held again", leave >> hold, pure ())
+                    ]
+                    $ \(name, write, restore) -> forM_ [1 .. accesses] $ \at -> do
+                        during <- writingDuring hook at write asked
+                        restore
+                        (name, at, refusedPoint during) `shouldBe` (name, at, True)
+    it
+        "a move whose publication is met by a cancellation is still counted and dated"
+        $ do
+            hook <- newHook
+            withRigHooked hook $ \rig -> do
+                mapM_ (runEvent (rgDriver rig) . fst) (prBefore chain)
+                let leave = followBlock (rgDriver rig) (prNext chain)
+                    hold = rollBackTo (rgDriver rig) (prTip chain)
+                (accesses, _) <- counting hook leave
+                writeIORef (rgClock rig) 1000
+                hold
+                counter <- newIORef (0 :: Int)
+                let spin = forM_ [1 .. 3000000 :: Int] $ \_ -> modifyIORef' counter (+ 1)
+                    next = tipPoint (prNext chain)
+                forM_ [1 .. accesses] $ \at -> do
+                    inside <- newEmptyMVar
+                    done <- newEmptyMVar
+                    writeIORef (rgClock rig) 1000
+                    _ <- try @SomeException hold
+                    writeIORef (hookCount hook) 0
+                    writeIORef (hookAt hook) (Just (at, putMVar inside () >> spin))
+                    writer <-
+                        forkIO $
+                            try @SomeException leave >>= putMVar done
+                    takeMVar inside
+                    writeIORef (rgClock rig) 1100
+                    throwTo writer ThreadKilled
+                    _ <- timeout 10000000 (takeMVar done)
+                    writeIORef (hookAt hook) Nothing
+                    writeIORef (rgClock rig) 1110
+                    one <- held rig
+                    -- a block that was applied is dated by its own write, not
+                    -- by the move before it
+                    when (heldPoint one == next) $
+                        (at, heldSinceMoved one) `shouldBe` (at, 10)
     it
         "the profile binds points, lists address membership alone and walks no lineage"
         $ withRig
