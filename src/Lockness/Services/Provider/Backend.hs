@@ -36,6 +36,7 @@ module Lockness.Services.Provider.Backend
     ) where
 
 import CSMT.Hashes (Hash (..))
+import Cardano.Crypto.Hash qualified as Crypto
 import Cardano.UTxOCSMT.Application.Database.Embed
     ( EmbeddedColumns (..)
     , EmbeddedStore (..)
@@ -44,17 +45,16 @@ import Cardano.UTxOCSMT.Application.Database.Implementation.AssetTree
     ( AssetTreeOps (..)
     )
 import Cardano.UTxOCSMT.Application.Run.Config (assetTreeOps)
-import ChainFollower.Rollbacks.Store (RollbackResult (..))
 import Control.Exception
     ( SomeAsyncException
     , SomeException
+    , bracket_
     , displayException
-    , finally
     , fromException
     , throwIO
     , try
     )
-import Control.Monad (forM)
+import Control.Monad (forM, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.IORef
@@ -104,34 +104,33 @@ data Backend = Backend
 {- | A backend over a store for a network; the clock gives seconds.
 
 The store it hands out writes as the given one does, and notes each
-block applied and each rollback done: the instant, for the age of the
-held point, and a counter that a read at a named point checks to know the
-tip stood still while it ran. The follower must write through it.
+write that moved the tip of the store: the instant, for the age of the
+held point. A write that left the tip where it was, a rollback that
+failed or a seed that was not taken, notes nothing. The follower must
+write through it.
 -}
 newBackend :: Network -> IO Word64 -> ProviderStore -> IO Backend
 newBackend network clock store = do
     start <- clock
     movedAt <- newIORef start
-    -- even: no write is running; it changes before and after every write
+    -- odd while a write runs
     window <- newWindow
-    let around :: IO a -> IO a
-        around = inWindow (pure ()) window
-        moved = clock >>= writeIORef movedAt
-        -- the instant is noted inside the window, so a read that sees the
-        -- window shut sees the block and its instant together
+    let tipNow = storeRead store tipPoint
+        -- a write, with its instant noted inside the window when, and only
+        -- when, it moved the tip: a read that sees the window shut sees the
+        -- block and its instant together
+        writing :: IO a -> IO a
+        writing write = inWindow (pure ()) window $ do
+            before <- tipNow
+            result <- write
+            after <- tipNow
+            when (before /= after) (clock >>= writeIORef movedAt)
+            pure result
         noted =
             store
-                { storeWrite = \transaction -> around $ do
-                    result <- storeWrite store transaction
-                    moved
-                    pure result
-                , storeRollbackTo = \following count target -> around $ do
-                    answer@(result, _) <-
-                        storeRollbackTo store following count target
-                    case result of
-                        RollbackSucceeded _ -> moved
-                        _ -> pure ()
-                    pure answer
+                { storeWrite = writing . storeWrite store
+                , storeRollbackTo = \following count target ->
+                    writing (storeRollbackTo store following count target)
                 }
     pure
         Backend
@@ -158,13 +157,13 @@ windowOpen :: Window -> IO Bool
 windowOpen window = odd <$> windowCount window
 
 {- | Run an action with the window open. The action given first runs right
-after the window opens, before the write.
+after the window opens, before the write. Opening and closing are
+installed together, so an exception thrown to the thread at any moment
+leaves the window as it was found.
 -}
 inWindow :: IO () -> Window -> IO a -> IO a
-inWindow opened (Window count) action = do
-    bump
-    opened
-    action `finally` bump
+inWindow opened (Window count) =
+    bracket_ (bump >> opened) bump
   where
     bump = atomicModifyIORef' count (\n -> (n + 1, ()))
 
@@ -321,14 +320,17 @@ provider network clock store movedAt epoch =
                         NotCoveredRefusal OperationOutputs
 
     readAddress at address = do
-        before <- windowCount epoch
         read' <- readStore store (outputsRead address)
-        after <- windowCount epoch
-        case read' of
-            Left refusal -> pure (Left refusal)
-            Right (point, built, assetRoot, creators)
+        -- the tip at the end of the read, for a read at a named point
+        end <- case namedPoint at of
+            Just _ -> readStore store tipPoint
+            Nothing -> pure (Right Nothing)
+        case (read', end) of
+            (Left refusal, _) -> pure (Left refusal)
+            (_, Left refusal) -> pure (Left refusal)
+            (Right (point, built, assetRoot, creators), Right ending)
                 | Just named <- namedPoint at
-                , not (stoodStill before after point named) ->
+                , not (stoodStill point ending named) ->
                     pure . Left . RefuseUnavailablePoint $
                         UnavailablePointRefusal network named
                 | otherwise -> case built of
@@ -349,11 +351,10 @@ provider network clock store movedAt epoch =
         AtPoint named -> Just named
         AtTip -> Nothing
 
-    -- the tip was the named point, and no write ran while the read did
-    stoodStill before after point named =
-        even before
-            && before == after
-            && fmap chainPoint point == Just named
+    -- the tip was the named point when the read began, and still is
+    stoodStill point ending named =
+        fmap chainPoint point == Just named
+            && fmap chainPoint ending == Just named
 
     served' held assetRoot proven =
         case (proven, assetRoot) of
@@ -464,7 +465,14 @@ evidenced (output, creator) = do
 materialOf :: ByteString -> TransactionEntry -> Either Text TxMaterial
 materialOf identifier entry =
     case splitTransaction (teValid entry) (teBytes entry) of
-        Right material -> Right material
+        Right material
+            | bodyHash material == identifier -> Right material
+            | otherwise ->
+                Left
+                    ( "the bytes stored for the transaction "
+                        <> hex identifier
+                        <> " are of another transaction"
+                    )
         Left reason ->
             Left
                 ( "the transaction "
@@ -472,6 +480,11 @@ materialOf identifier entry =
                     <> " as stored cannot be cut into its parts: "
                     <> reason
                 )
+  where
+    bodyHash material =
+        let TransactionBody body = txBody material
+         in Crypto.hashToBytes
+                (Crypto.hashWith id body :: Crypto.Hash Crypto.Blake2b_256 ByteString)
 
 {- | Read the store, once; a store that cannot be read refuses as
 unavailable, and an exception that is not about the read goes on.
