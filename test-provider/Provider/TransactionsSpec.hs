@@ -36,6 +36,7 @@ import Lockness.Services.Provider.Transactions
     , transactionById
     , undoTransactions
     )
+import Provider.Fixtures
 import Provider.Harness
 import Provider.Model
 import Provider.Wire
@@ -117,42 +118,6 @@ onDisk = describe "generated chains on a RocksDB database" $
                             (null violations)
 
 -- Real blocks ----------------------------------------------------------
-
-data Fixture = Fixture
-    { fxName :: String
-    , fxPoint :: BlockPoint
-    , fxFacts :: BlockFacts
-    , fxCarried :: [Carried]
-    }
-
-byronEpochSlots :: Word64
-byronEpochSlots = 21600
-
-loadFixtures :: IO [Fixture]
-loadFixtures = do
-    directory <-
-        fromMaybe "test/fixtures" <$> lookupEnv "PROVIDER_FIXTURES"
-    index <- BC.readFile (directory </> "blocks.tsv")
-    mapM (loadOne directory) (drop 1 (BC.lines index))
-
-loadOne :: FilePath -> ByteString -> IO Fixture
-loadOne directory line = do
-    let fields = BC.split '\t' line
-        name = BC.unpack (fields !! 0)
-        hexOf =
-            either (error . ("fixture hash: " <>)) id
-                . Base16.decode
-                . (fields !!)
-        point = BlockPoint (read (BC.unpack (fields !! 4))) (hexOf 5)
-        path = directory </> "blocks" </> name <> ".bin"
-    present <- doesFileExist path
-    unless present (fail ("no fixture file " <> path))
-    wire <- BS.readFile path
-    block <- case decodeBlock byronEpochSlots wire of
-        Right b -> pure b
-        Left err -> fail ("fixture " <> name <> ": " <> err)
-    pure
-        (Fixture name point (extractBlockFacts block) (carriedFromWire wire))
 
 expectedOf :: Fixture -> Carried -> TransactionEntry
 expectedOf fx c =

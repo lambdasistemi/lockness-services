@@ -28,6 +28,12 @@ data Carried = Carried
     , cdPosition :: Word32
     , cdValid :: Bool
     , cdBytes :: ByteString
+    , cdBody :: ByteString
+    -- ^ the body, a span of the block
+    , cdWitnesses :: ByteString
+    -- ^ the witness set, a span of the block
+    , cdAuxiliary :: Maybe ByteString
+    -- ^ the auxiliary data, a span of the block, when it has any
     }
     deriving stock (Eq, Show)
 
@@ -58,7 +64,14 @@ carriedIn 0 _ = []
 carriedIn 1 block = case arrayItems block of
     [_, body, _] -> case arrayItems body of
         (payload : _) ->
-            [ Carried (blake2b (bodyOf wrapper)) i True wrapper
+            [ Carried
+                (blake2b (bodyOf wrapper))
+                i
+                True
+                wrapper
+                (bodyOf wrapper)
+                (witnessesOf wrapper)
+                Nothing
             | (i, wrapper) <- zip [0 ..] (arrayItems payload)
             ]
         _ -> []
@@ -68,20 +81,29 @@ carriedIn era block = case arrayItems block of
         let invalid = case rest of
                 [indices] -> unsignedValue <$> arrayItems indices
                 _ -> []
-            auxOf i =
-                fromMaybe (BS.pack [0xf6]) $
-                    lookup i [(unsignedValue k, v) | (k, v) <- mapItems aux]
+            auxPresent i =
+                lookup i [(unsignedValue k, v) | (k, v) <- mapItems aux]
+            auxOf i = fromMaybe (BS.pack [0xf6]) (auxPresent i)
          in [ Carried
                 (blake2b body)
                 (fromIntegral i)
                 (valid i invalid)
                 (assemble era (valid i invalid) body wit (auxOf i))
+                body
+                wit
+                (auxPresent i)
             | (i, body, wit) <-
                 zip3 [0 :: Word64 ..] (arrayItems bodies) (arrayItems witnesses)
             ]
     _ -> error "carriedIn: Shelley-family block"
   where
     valid i invalid = i `notElem` invalid
+
+-- | The witnesses of a Byron transaction: the second of its pair.
+witnessesOf :: ByteString -> ByteString
+witnessesOf wrapper = case arrayItems wrapper of
+    (_ : witnesses : _) -> witnesses
+    _ -> error "witnessesOf: a Byron transaction without witnesses"
 
 -- | A transaction put together from the pieces its block holds.
 assemble :: Word64 -> Bool -> Item -> Item -> Item -> ByteString

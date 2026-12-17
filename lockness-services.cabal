@@ -43,7 +43,10 @@ library
     Lockness.Services.Archive.Scan
     Lockness.Services.Archive.Stream
     Lockness.Services.Archive.Types
+    Lockness.Services.Provider.Backend
+    Lockness.Services.Provider.Evidence
     Lockness.Services.Provider.Follower
+    Lockness.Services.Provider.Material
     Lockness.Services.Provider.Store
     Lockness.Services.Provider.TransactionColumns
     Lockness.Services.Provider.Transactions
@@ -91,6 +94,7 @@ library
     , rocksdb-kv-transactions:kv-transactions
     , some
     , stm
+    , text
     , time
     , transformers
 
@@ -160,16 +164,21 @@ test-suite devnet-tests
     , base >=4 && <5
     , bytestring
     , cardano-crypto-class
+    , cardano-ledger-allegra
+    , cardano-ledger-alonzo
     , cardano-ledger-api
     , cardano-ledger-binary
     , cardano-ledger-byron
     , cardano-ledger-core
+    , cardano-ledger-conway
+    , cardano-ledger-mary
     , cardano-node-clients
     , cardano-node-clients:devnet
     , cardano-strict-containers
     , containers
     , filepath
     , hspec
+    , haskell-lockness
     , lockness-services
     , microlens
     , ouroboros-consensus
@@ -184,13 +193,19 @@ test-suite provider-tests
   default-language: GHC2021
   ghc-options:      -threaded
   other-modules:
+    Provider.BackendSpec
     Provider.Blocks
     Provider.Cbor
     Provider.Chain
     Provider.ComposedSpec
     Provider.Driver
+    Provider.EvidenceSpec
+    Provider.Fixtures
     Provider.Harness
+    Provider.Interleave
+    Provider.MaterialSpec
     Provider.Model
+    Provider.Rig
     Provider.TransactionsSpec
     Provider.Wire
 
@@ -217,6 +232,7 @@ test-suite provider-tests
     , directory
     , filepath
     , hspec
+    , haskell-lockness
     , lens
     , lockness-services
     , mts:csmt
@@ -226,4 +242,5 @@ test-suite provider-tests
     , rocksdb-kv-transactions
     , rocksdb-kv-transactions:kv-transactions
     , some
+    , text
     , temporary

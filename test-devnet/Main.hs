@@ -14,8 +14,15 @@ PATH, as in that library.
 module Main (main) where
 
 import Cardano.Chain.Slotting (EpochSlots (..))
+import Cardano.Crypto.DSIGN
+    ( Ed25519DSIGN
+    , SignKeyDSIGN
+    , deriveVerKeyDSIGN
+    )
 import Cardano.Crypto.Hash (hashToBytes)
 import Cardano.Ledger.Address (serialiseAddr)
+import Cardano.Ledger.Allegra.Scripts (mkRequireSignatureTimelock)
+import Cardano.Ledger.Alonzo.Scripts (AlonzoScript (NativeScript))
 import Cardano.Ledger.Api
     ( coinTxOutL
     , feeTxBodyL
@@ -26,10 +33,22 @@ import Cardano.Ledger.Api
     , outputsTxBodyL
     , txIdTx
     )
+import Cardano.Ledger.Api.Tx (witsTxL)
+import Cardano.Ledger.Api.Tx.Body (mintTxBodyL)
+import Cardano.Ledger.Api.Tx.Wits (scriptTxWitsL)
 import Cardano.Ledger.BaseTypes (TxIx (..))
 import Cardano.Ledger.Binary (EncCBOR, natVersion, serialize')
 import Cardano.Ledger.Coin (Coin (..))
-import Cardano.Ledger.Hashes (extractHash)
+import Cardano.Ledger.Conway (ConwayEra)
+import Cardano.Ledger.Core (TxOut, hashScript)
+import Cardano.Ledger.Hashes (ScriptHash (..), extractHash)
+import Cardano.Ledger.Keys (VKey (..), hashKey)
+import Cardano.Ledger.Mary.Value
+    ( AssetName (..)
+    , MaryValue (..)
+    , MultiAsset (..)
+    , PolicyID (..)
+    )
 import Cardano.Ledger.TxIn (TxId (..), TxIn (..))
 import Cardano.Ledger.Val (inject)
 import Cardano.Node.Client.E2E.Devnet (withCardanoNode)
@@ -43,6 +62,7 @@ import Cardano.Node.Client.E2E.Setup
     , keyHashFromSignKey
     , mkSignKey
     )
+import Cardano.Node.Client.Ledger (ConwayTx)
 import Cardano.Node.Client.N2C.Connection
     ( newLSQChannel
     , newLTxSChannel
@@ -62,16 +82,46 @@ import Cardano.Node.Client.Submitter
 import Cardano.Node.Client.Types (Block)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (withAsync)
-import Control.Monad ((>=>))
+import Control.Monad (when, (>=>))
 import Data.ByteString (ByteString)
+import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Short qualified as SBS
-import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.IORef
+    ( IORef
+    , modifyIORef'
+    , newIORef
+    , readIORef
+    , writeIORef
+    )
 import Data.List (sort)
+import Data.List.NonEmpty (NonEmpty (..))
+import Data.List.NonEmpty qualified as NE
+import Data.Map.Strict qualified as Map
 import Data.Sequence.Strict qualified as StrictSeq
 import Data.Set qualified as Set
 import Data.Word (Word64)
+import GHC.Clock (getMonotonicTime)
 import Lens.Micro ((&), (.~), (^.))
+import Lockness.Seam.Capability qualified as Capability
+import Lockness.Seam.Objects qualified as Seam
+import Lockness.Seam.Provider qualified as Seam (Provider (..))
+import Lockness.Seam.Reader qualified as Reader
+import Lockness.Seam.UniqueToken
+    ( WalkAnswer (..)
+    , WalkEnd (..)
+    , WalkStart (..)
+    , WalkStep (..)
+    , walkUniqueToken
+    )
 import Lockness.Services.Archive.Types qualified as Archive
+import Lockness.Services.Provider.Backend
+    ( Backend (..)
+    , newBackend
+    )
+import Lockness.Services.Provider.Evidence
+    ( verifyOutputs
+    , verifyOutputsAgainst
+    )
 import Lockness.Services.Provider.Follower
     ( FollowerConfig (..)
     , withFollower
@@ -105,14 +155,19 @@ import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Timeout (timeout)
 import Test.Hspec
-    ( aroundAll
+    ( Spec
+    , aroundAll
     , aroundAllWith
     , describe
     , expectationFailure
-    , hspec
     , it
     , shouldBe
     , shouldSatisfy
+    )
+import Test.Hspec.Runner
+    ( Summary (..)
+    , evaluateSummary
+    , hspecResult
     )
 
 -- | The tip of the node: its point and its block number.
@@ -122,66 +177,90 @@ data Tip = Tip
     }
     deriving stock (Eq, Show)
 
+{- | The examples of the suite. A suite that registered none of its cases
+would pass, so the count is asserted.
+-}
+expectedExamples :: Int
+expectedExamples = 4
+
 main :: IO ()
-main =
-    hspec $
-        aroundAll withDevnetSocket $
-            describe "The devnet" $
-                do
-                    it "starts a node from the genesis of the devnet library" $
-                        queryTip >=> (`shouldSatisfy` (/= Nothing))
-                    -- one follower and one store for what follows
-                    aroundAllWith withFollowedStore $ do
-                        it
-                            "has the follower write blocks into the store \
-                            \until the store's point is the node's tip, with \
-                            \the address tree built, and keep up with it"
-                            $ \(socket, store) -> do
-                                seen <- newIORef (Nothing, Nothing)
-                                first <-
-                                    reach socket store seen warmUpBlocks
-                                -- a follower that stopped applying after
-                                -- some blocks has matched the tip once; it
-                                -- cannot match it again after the node has
-                                -- moved on
-                                _ <-
-                                    reach
-                                        socket
-                                        store
-                                        seen
-                                        (first + keepUpBlocks)
-                                pure ()
-                        it
-                            "finds a submitted payment by its identifier \
-                            \in that store and, in the same read, its output \
-                            \at the paid address with a proof that verifies"
-                            $ \(socket, store) -> do
-                                seen <- newIORef (Nothing, Nothing)
-                                _ <- reach socket store seen 1
-                                payment <- pay socket
-                                (snapshot, entry) <- untilFound store payment
-                                teValid entry `shouldBe` True
-                                snPoint snapshot
-                                    `shouldSatisfy` maybe
-                                        False
-                                        ( (>= Archive.bpSlot (teBlock entry))
-                                            . Archive.bpSlot
-                                        )
-                                answeredAt
-                                    (pmAddress payment)
-                                    snapshot
-                                    [(pmReference payment, pmOutput payment)]
-                                funds <- readFunds store
-                                -- the genesis output is spent, the change
-                                -- is there
-                                answeredAt
-                                    (serialiseAddr genesisAddr)
-                                    funds
-                                    [
-                                        ( pmChangeReference payment
-                                        , pmChange payment
-                                        )
-                                    ]
+main = do
+    summary <- hspecResult spec
+    when (summaryExamples summary /= expectedExamples) $
+        ioError $
+            userError $
+                "the suite ran "
+                    <> show (summaryExamples summary)
+                    <> " examples, expected "
+                    <> show expectedExamples
+    evaluateSummary summary
+
+spec :: Spec
+spec =
+    aroundAll withDevnetSocket $
+        describe "The devnet" $
+            do
+                it "starts a node from the genesis of the devnet library" $
+                    queryTip >=> (`shouldSatisfy` (/= Nothing))
+                -- one follower and one store for what follows
+                aroundAllWith withFollowedStore $ do
+                    it
+                        "has the follower write blocks into the store \
+                        \until the store's point is the node's tip, with \
+                        \the address tree built, and keep up with it"
+                        $ \(socket, store, _) -> do
+                            seen <- newIORef (Nothing, Nothing)
+                            first <-
+                                reach socket store seen warmUpBlocks
+                            -- a follower that stopped applying after
+                            -- some blocks has matched the tip once; it
+                            -- cannot match it again after the node has
+                            -- moved on
+                            _ <-
+                                reach
+                                    socket
+                                    store
+                                    seen
+                                    (first + keepUpBlocks)
+                            pure ()
+                    it
+                        "finds a submitted payment by its identifier \
+                        \in that store and, in the same read, its output \
+                        \at the paid address with a proof that verifies"
+                        $ \(socket, store, _) -> do
+                            seen <- newIORef (Nothing, Nothing)
+                            _ <- reach socket store seen 1
+                            payment <- pay socket
+                            (snapshot, entry) <- untilFound store payment
+                            teValid entry `shouldBe` True
+                            snPoint snapshot
+                                `shouldSatisfy` maybe
+                                    False
+                                    ( (>= Archive.bpSlot (teBlock entry))
+                                        . Archive.bpSlot
+                                    )
+                            answeredAt
+                                (pmAddress payment)
+                                snapshot
+                                [(pmReference payment, pmOutput payment)]
+                            funds <- readFunds store
+                            -- the genesis output is spent, the change
+                            -- is there
+                            answeredAt
+                                (serialiseAddr genesisAddr)
+                                funds
+                                [
+                                    ( pmChangeReference payment
+                                    , pmChange payment
+                                    )
+                                ]
+                    it
+                        "reads a unique token back through the seam: \
+                        \the last holder's address at a held point with \
+                        \proofs that verify, and the walk from the last \
+                        \output to the mint, over the exact transactions \
+                        \submitted, each fetched from the provider"
+                        walksTokenToMint
 
 {- | The follower must match a tip that is already this many blocks long,
 ten seconds of devnet, and then match it again after the node has added
@@ -200,9 +279,13 @@ withDevnetSocket action = do
     genesis <- genesisDir
     withCardanoNode genesis $ \socket _startTime -> action socket
 
--- | A new store, followed from the origin of the node's chain.
-withProvider :: FilePath -> (ProviderStore -> IO a) -> IO a
-withProvider socket action = do
+{- | A new store, followed from the origin of the node's chain, and the
+seam provider over it. The follower writes through the provider's own
+store so that the provider notes each move of the chain.
+-}
+withFollowedProvider
+    :: FilePath -> ((ProviderStore, Seam.Provider) -> IO a) -> IO a
+withFollowedProvider socket action = do
     genesis <- genesisDir
     let config =
             FollowerConfig
@@ -216,8 +299,13 @@ withProvider socket action = do
                         }
                 }
     withSystemTempDirectory "devnet-store" $ \directory ->
-        withProviderStore directory $ \store ->
-            withFollower config (providerChain store) (action store)
+        withProviderStore directory $ \store -> do
+            backend <-
+                newBackend servedNetwork (round <$> getMonotonicTime) store
+            withFollower
+                config
+                (providerChain (backendStore backend))
+                (action (store, backendProvider backend))
 
 {- | Query the node's tip over local state query, a protocol the follower
 does not use. Nothing at the origin.
@@ -247,9 +335,12 @@ queryTip socket = do
 
 -- | A new store followed from the origin, next to the node's socket.
 withFollowedStore
-    :: ((FilePath, ProviderStore) -> IO ()) -> FilePath -> IO ()
+    :: ((FilePath, ProviderStore, Seam.Provider) -> IO ())
+    -> FilePath
+    -> IO ()
 withFollowedStore action socket =
-    withProvider socket $ \store -> action (socket, store)
+    withFollowedProvider socket $ \(store, provider) ->
+        action (socket, store, provider)
 
 -- | One read of the store at the genesis funds' address.
 readFunds :: ProviderStore -> IO Snapshot
@@ -381,3 +472,291 @@ answeredAt address snapshot expected =
                 `shouldBe` sort expected
             map (verifyOutput address root) outputs
                 `shouldBe` map (const True) expected
+
+-- | The network the provider serves: the magic of the devnet.
+servedNetwork :: Seam.Network
+servedNetwork = Seam.Network 42
+
+-- The unique token ----------------------------------------------------
+
+-- | The keys that hold the token in turn after the genesis key minted it.
+holderOne, holderTwo, holderThree :: SignKeyDSIGN Ed25519DSIGN
+holderOne = mkSignKey "the first holder of the provider test token"
+holderTwo = mkSignKey "the second holder of the provider test token"
+holderThree = mkSignKey "the third holder of the provider test token"
+
+-- | The policy: a native script that asks for the genesis key's signature.
+tokenScript :: AlonzoScript ConwayEra
+tokenScript =
+    NativeScript
+        ( mkRequireSignatureTimelock
+            (hashKey (VKey (deriveVerKeyDSIGN genesisSignKey)))
+        )
+
+tokenPolicy :: PolicyID
+tokenPolicy = PolicyID (hashScript @ConwayEra tokenScript)
+
+tokenName :: AssetName
+tokenName = AssetName (SBS.toShort (BC.pack "unique-token"))
+
+-- | The token as the seam names it.
+seamToken :: Seam.Asset
+seamToken =
+    Seam.Asset
+        (Seam.PolicyId policyBytes)
+        (Seam.AssetName (BC.pack "unique-token"))
+  where
+    PolicyID (ScriptHash policyHash) = tokenPolicy
+    policyBytes = hashToBytes policyHash
+
+-- | The one token and the lovelace that travels with it.
+holding :: Integer -> MaryValue
+holding lovelace =
+    MaryValue
+        (Coin lovelace)
+        (MultiAsset (Map.singleton tokenPolicy (Map.singleton tokenName 1)))
+
+-- | The output that holds the token at a holder's address.
+tokenOutput :: SignKeyDSIGN Ed25519DSIGN -> Integer -> TxOut ConwayEra
+tokenOutput holder lovelace =
+    mkBasicTxOut
+        (enterpriseAddr (keyHashFromSignKey holder))
+        (holding lovelace)
+
+-- | A transaction of the token's path and the output that holds it after.
+data Link = Link
+    { lkTx :: ConwayTx
+    , lkId :: Seam.TxId
+    , lkTxIn :: TxIn
+    , lkInput :: Seam.TxInput
+    , lkAddress :: ByteString
+    , lkOutput :: ByteString
+    }
+
+-- | The link of a transaction whose first output holds the token.
+linkOf
+    :: ConwayTx -> SignKeyDSIGN Ed25519DSIGN -> Integer -> Link
+linkOf tx holder lovelace =
+    Link
+        { lkTx = tx
+        , lkId = identifier
+        , lkTxIn = TxIn txId (TxIx 0)
+        , lkInput = Seam.TxInput identifier 0
+        , lkAddress =
+            serialiseAddr (enterpriseAddr (keyHashFromSignKey holder))
+        , lkOutput = encoded (tokenOutput holder lovelace)
+        }
+  where
+    txId@(TxId hash) = txIdTx tx
+    identifier = Seam.TxId (hashToBytes (extractHash hash))
+
+pathFee, pathHeld :: Integer
+pathFee = 1000000
+pathHeld = 20000000
+
+{- | The path of the token: the genesis key mints one into the first
+holder's output, and each holder passes it on.
+-}
+tokenPath :: (TxIn, Integer) -> [Link]
+tokenPath (funds, total) = [mint, firstPass, secondPass]
+  where
+    mint = linkOf mintTx holderOne pathHeld
+    mintTx =
+        addKeyWitness
+            genesisSignKey
+            ( mkBasicTx
+                ( mkBasicTxBody
+                    & inputsTxBodyL .~ Set.singleton funds
+                    & outputsTxBodyL
+                        .~ StrictSeq.fromList
+                            [ tokenOutput holderOne pathHeld
+                            , mkBasicTxOut
+                                genesisAddr
+                                ( MaryValue
+                                    (Coin (total - pathHeld - pathFee))
+                                    mempty
+                                )
+                            ]
+                    & feeTxBodyL .~ Coin pathFee
+                    & mintTxBodyL
+                        .~ MultiAsset
+                            (Map.singleton tokenPolicy (Map.singleton tokenName 1))
+                )
+                & witsTxL . scriptTxWitsL
+                    .~ Map.singleton
+                        (hashScript @ConwayEra tokenScript)
+                        tokenScript
+            )
+    firstPass = passOn holderOne mint holderTwo (pathHeld - pathFee)
+    secondPass =
+        passOn holderTwo firstPass holderThree (pathHeld - 2 * pathFee)
+
+-- | A holder passes the token on to another holder.
+passOn
+    :: SignKeyDSIGN Ed25519DSIGN
+    -> Link
+    -> SignKeyDSIGN Ed25519DSIGN
+    -> Integer
+    -> Link
+passOn from previous to lovelace = linkOf tx to lovelace
+  where
+    tx =
+        addKeyWitness
+            from
+            ( mkBasicTx
+                ( mkBasicTxBody
+                    & inputsTxBodyL .~ Set.singleton (lkTxIn previous)
+                    & outputsTxBodyL
+                        .~ StrictSeq.singleton (tokenOutput to lovelace)
+                    & feeTxBodyL .~ Coin pathFee
+                )
+            )
+
+-- | The genesis output the path spends, and its lovelace.
+genesisFunds :: FilePath -> IO (TxIn, Integer)
+genesisFunds socket = do
+    lsq <- newLSQChannel 16
+    ltxs <- newLTxSChannel 16
+    withAsync (runNodeClient devnetMagic socket lsq ltxs) $ \_ -> do
+        funds <- queryUTxOs (mkN2CProvider lsq) genesisAddr
+        case funds of
+            [(spent, held)] ->
+                let Coin total = held ^. coinTxOutL in pure (spent, total)
+            _ -> fail ("genesis holds " <> show (length funds) <> " outputs")
+
+-- | Submit a transaction to the node.
+submitOne :: FilePath -> ConwayTx -> IO ()
+submitOne socket tx = do
+    lsq <- newLSQChannel 16
+    ltxs <- newLTxSChannel 16
+    withAsync (runNodeClient devnetMagic socket lsq ltxs) $ \_ ->
+        submitTx (mkN2CSubmitter ltxs) tx >>= \case
+            Submitted _ -> pure ()
+            Rejected reason ->
+                fail ("the node rejected a transaction: " <> show reason)
+
+-- | Wait until the provider serves the transaction.
+untilServed :: Seam.Provider -> Seam.TxId -> IO ()
+untilServed provider identifier =
+    timeout (60 * seconds) go
+        >>= maybe (fail "within a minute a transaction was not served") pure
+  where
+    go = do
+        answer <-
+            Seam.providerTransactions
+                provider
+                (Seam.TransactionsRequest servedNetwork (identifier :| []))
+        case answer of
+            Right served
+                | [Seam.TransactionFound _] <-
+                    NE.toList (Seam.answerValue served) ->
+                    pure ()
+            _ -> threadDelay 20000 >> go
+
+{- | A token minted once and passed through two more holders is read back
+through the seam's reader: the last address at a held point, with proofs
+that verify, and the whole path from the last output to the mint, every
+transaction of it fetched from the provider.
+-}
+walksTokenToMint :: (FilePath, ProviderStore, Seam.Provider) -> IO ()
+walksTokenToMint (socket, store, provider) = do
+    seen <- newIORef (Nothing, Nothing)
+    _ <- reach socket store seen 1
+    path <- tokenPath <$> genesisFunds socket
+    mapM_
+        ( \link -> submitOne socket (lkTx link) >> untilServed provider (lkId link)
+        )
+        path
+    final <- case reverse path of
+        link : _ -> pure link
+        [] -> fail "the path is empty"
+    asked <- newIORef []
+    let counted =
+            provider
+                { Seam.providerTransactions = \request -> do
+                    let Seam.TransactionsRequest _ ids = request
+                    modifyIORef' asked (<> NE.toList ids)
+                    Seam.providerTransactions provider request
+                }
+    outcome <-
+        Reader.withProvider
+            ( Capability.andEvidence
+                Capability.SAddressMembership
+                Capability.needSnapshot
+            )
+            servedNetwork
+            counted
+            $ \reader -> do
+                let named attempts = do
+                        held <- Reader.points reader
+                        point <- case held of
+                            Right answer
+                                | one : _ <- Seam.answerValue answer ->
+                                    pure (Seam.heldPoint one)
+                            other ->
+                                fail
+                                    ( "no held point: "
+                                        <> either show (const "none") other
+                                    )
+                        answer <-
+                            Reader.outputs
+                                reader
+                                (Reader.atPoint point)
+                                ( Seam.QueryAddress
+                                    (Seam.Address (lkAddress final))
+                                )
+                        case answer of
+                            Right got ->
+                                pure
+                                    ( point
+                                    , Seam.answerAt got
+                                    , Seam.answerValue got
+                                    , fmap
+                                        (fmap Capability.evidencePayload)
+                                        (Seam.answerWitness got)
+                                    )
+                            -- the node adds a block every tenth of a
+                            -- second: a read at a point that has just
+                            -- been left is refused and tried again at
+                            -- the point held now
+                            Left (Reader.Refused (Seam.RefuseUnavailablePoint _))
+                                | attempts > (0 :: Int) ->
+                                    named (attempts - 1)
+                            Left refusal -> fail (show refusal)
+                read' <- named 50
+                walked <-
+                    walkUniqueToken
+                        reader
+                        seamToken
+                        (FromOutput (lkInput final))
+                        []
+                pure (read', walked)
+    ((point, at, entries, witness), walked) <-
+        either (fail . show) pure outcome
+    at `shouldBe` Seam.AtPoint point
+    entries
+        `shouldBe` [ Seam.OutputEntry
+                        (lkInput final)
+                        (Seam.Output (lkOutput final))
+                   ]
+    let address = Seam.Address (lkAddress final)
+    case verifyOutputs address entries witness of
+        Right (Just root) ->
+            verifyOutputsAgainst root address entries witness
+                `shouldBe` Right ()
+        other -> expectationFailure (show other)
+    case walked of
+        Right WalkAnswer{walkEnd, walkSteps} -> do
+            walkEnd `shouldBe` NoIntersection
+            map stepTransaction walkSteps `shouldBe` map lkId path
+            map stepCreated walkSteps
+                `shouldBe` [ Just
+                            ( Seam.OutputEntry
+                                (lkInput link)
+                                (Seam.Output (lkOutput link))
+                            )
+                           | link <- path
+                           ]
+        Left refusal -> expectationFailure (show refusal)
+    requested <- readIORef asked
+    map lkId path `shouldSatisfy` all (`elem` requested)
