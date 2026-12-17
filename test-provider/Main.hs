@@ -18,7 +18,7 @@ passes, so the count is asserted: a case that is not registered, or a
 module that is left out of the list below, changes it.
 -}
 expectedExamples :: Int
-expectedExamples = 150
+expectedExamples = 155
 
 spec :: Spec
 spec = do

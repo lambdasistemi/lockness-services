@@ -32,6 +32,7 @@ module Provider.Rig
     , answered
     ) where
 
+import Control.Monad (join)
 import Data.ByteString (ByteString)
 import Data.IORef (IORef, newIORef, readIORef)
 import Data.List.NonEmpty (NonEmpty)
@@ -66,6 +67,8 @@ data Rig = Rig
     -- ^ the network the provider was made for
     , rgClock :: IORef Word64
     -- ^ the seconds the provider's cursor reads
+    , rgGate :: IORef (IO ())
+    -- ^ what runs each time the provider reads the clock, before it reads it; nothing, unless a case sets it
     }
 
 -- | The network the rig serves, and another.
@@ -87,7 +90,12 @@ withRigOn network hook action =
     withSystemTempDirectory "provider-backend" $ \directory ->
         withTreesStore providerColumns (hooked hook) directory $ \store -> do
             clock <- newIORef 1000
-            backend <- newBackend network (readIORef clock) store
+            gate <- newIORef (pure ())
+            backend <-
+                newBackend
+                    network
+                    (join (readIORef gate) >> readIORef clock)
+                    store
             driver <- newDriver (providerChain (backendStore backend))
             action
                 Rig
@@ -97,6 +105,7 @@ withRigOn network hook action =
                     , rgDriver = driver
                     , rgNetwork = network
                     , rgClock = clock
+                    , rgGate = gate
                     }
 
 -- | The outputs at an address of the generated chains.

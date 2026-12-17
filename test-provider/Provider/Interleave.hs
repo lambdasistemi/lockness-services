@@ -14,12 +14,22 @@ module Provider.Interleave
     , hooked
     , counting
     , writingDuring
+    , Around (..)
+    , writingAround
+    , settle
     , Prepared (..)
     , prepared
     ) where
 
-import Control.Concurrent.Async (wait, withAsync)
-import Control.Monad (forM_, when)
+import Control.Concurrent.Async
+    ( async
+    , poll
+    , wait
+    , waitCatch
+    , withAsync
+    )
+import Control.Exception (SomeException, try)
+import Control.Monad (forM_, void, when)
 import Data.IORef
     ( IORef
     , atomicModifyIORef'
@@ -141,3 +151,43 @@ writingDuring Hook{hookCount, hookAt} at write action = do
                 >>= maybe
                     (fail "the write did not commit while the read was open")
                     pure
+
+{- | What a read did with a write scheduled inside it: the answer of the
+read, whether the write had finished by the time the read returned, and
+how the write ended.
+-}
+data Around a = Around
+    { arRead :: a
+    , arFinishedInRead :: Bool
+    , arWrite :: Either SomeException ()
+    }
+
+-- | The microseconds a read gives a write it may be holding up, to commit.
+settle :: Int
+settle = 200000
+
+{- | Run the read with the write started on its own thread just before its
+n-th access. The read waits a moment ('settle') for the write to end and
+goes on whether it ended or not; the write is waited for after the read
+has returned. The answer says if the write finished while the read was
+open.
+-}
+writingAround :: Hook -> Int -> IO () -> IO a -> IO (Around a)
+writingAround Hook{hookCount, hookAt} at write action = do
+    writeIORef hookCount 0
+    started <- newIORef Nothing
+    writeIORef hookAt . Just . (,) at $ do
+        writer <- async (try write)
+        writeIORef started (Just writer)
+        void (timeout settle (waitCatch writer))
+    result <- action
+    left <- readIORef hookAt
+    when (isJust left) $ fail "the read never reached the write"
+    writer <-
+        readIORef started
+            >>= maybe (fail "the write was never started") pure
+    finished <- isJust <$> poll writer
+    written <-
+        timeout 10000000 (wait writer)
+            >>= maybe (fail "the write did not end after the read returned") pure
+    pure (Around result finished written)

@@ -17,8 +17,22 @@ import Cardano.UTxOCSMT.Application.Database.Embed
     ( EmbeddedColumns (..)
     , EmbeddedStore (..)
     )
-import Control.Concurrent (forkIO, throwTo)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
+import Control.Concurrent (forkIO, myThreadId, threadDelay, throwTo)
+import Control.Concurrent.Async
+    ( Async
+    , async
+    , asyncThreadId
+    , cancel
+    , wait
+    , waitCatch
+    , withAsync
+    )
+import Control.Concurrent.MVar
+    ( newEmptyMVar
+    , putMVar
+    , readMVar
+    , takeMVar
+    )
 import Control.Exception
     ( AsyncException (ThreadKilled)
     , Exception
@@ -30,6 +44,7 @@ import Control.Monad (forM_, unless, void, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
+import Data.Either (isRight)
 import Data.IORef
     ( modifyIORef'
     , newIORef
@@ -86,6 +101,7 @@ import Lockness.Services.Provider.Trees
     , ProvenOutput (..)
     , seedGenesis
     )
+import Lockness.Services.Provider.Trees qualified as Trees
 import Provider.Blocks
 import Provider.Cbor (arrayItems)
 import Provider.Chain
@@ -111,6 +127,7 @@ spec = do
         corpusCases template
     oneRead template
     pointBinding template
+    exclusion template
     refusals template
     profileAndCursor template
     transactionsAndLineage template
@@ -485,25 +502,6 @@ oneRead template = describe "one read of the provider while the chain moves" $ d
                     >>= either (expectationFailure . show) (wholly (prTipModel chain))
                 followBlock (rgDriver rig) (prNext chain)
     it
-        "a read at a named point that the tip leaves before the read ends is refused, naming the point"
-        $ withHookedRig
-        $ \hook rig -> do
-            let tipPoint =
-                    chainPoint
-                        (Archive.BlockPoint (btSlot (prTip chain)) (btHash (prTip chain)))
-            (accesses, _) <- counting hook (ask rig)
-            accesses `shouldSatisfy` (>= 6)
-            forM_ [1 .. accesses] $ \at -> do
-                during <-
-                    writingDuring hook at (followBlock (rgDriver rig) (prNext chain)) $
-                        readOutputs rig (AtPoint tipPoint) (addressQuery 0)
-                during
-                    `shouldBe` Left
-                        ( RefuseUnavailablePoint
-                            (UnavailablePointRefusal net tipPoint)
-                        )
-                rollBackTo (rgDriver rig) (prTip chain)
-    it
         "the check of one snapshot refuses a point of one block over the data of another"
         $ withHookedRig
         $ \_ rig -> do
@@ -586,6 +584,190 @@ pointBinding template = describe "reads at the tip and at named points" $ do
                 `shouldReturn` Right (AtPoint tip)
   where
     (>>>) f g = g . f
+
+-- A named read and a commit ---------------------------------------------
+
+exclusion :: HeaderTemplate -> Spec
+exclusion template = describe "a read of the held point and a commit of the store" $ do
+    let chain = prepared template
+        pointOfBuilt b = chainPoint (Archive.BlockPoint (btSlot b) (btHash b))
+        tip = pointOfBuilt (prTip chain)
+        next = pointOfBuilt (prNext chain)
+        leave rig = followBlock (rgDriver rig) (prNext chain)
+        hold rig = rollBackTo (rgDriver rig) (prTip chain)
+        asked rig = readOutputs rig (AtPoint tip) (addressQuery 0)
+        atTipOf rig = fmap answerAt <$> readOutputs rig AtTip (addressQuery 0)
+        withChain action = do
+            hook <- newHook
+            withRigHooked hook $ \rig -> do
+                mapM_ (runEvent (rgDriver rig) . fst) (prBefore chain)
+                action hook rig
+        held rig = do
+            answer <-
+                providerPoints (rgProvider rig) (PointsRequest net) >>= answered
+            case answerValue answer of
+                [one] -> pure one
+                other -> fail ("held points: " <> show other)
+        waitUntil flag = void . timeout 10000000 $ do
+            let loop = readIORef flag >>= \done -> unless done (threadDelay 1000 >> loop)
+            loop
+        -- a read of the held point stopped inside its snapshot until it is released
+        withOpenRead hook rig body = do
+            inside <- newEmptyMVar
+            release <- newEmptyMVar
+            writeIORef (hookCount hook) 0
+            writeIORef
+                (hookAt hook)
+                (Just (3, putMVar inside () >> takeMVar release))
+            withAsync (asked rig) $ \reader -> do
+                timeout 10000000 (takeMVar inside)
+                    >>= maybe (fail "the read never opened") pure
+                body reader (putMVar release ())
+        stillWaiting :: String -> Async b -> IO ()
+        stillWaiting what a =
+            timeout settle (waitCatch a)
+                >>= \r -> (what, isNothing r) `shouldBe` (what, True)
+        finishedOk :: String -> Async (Either SomeException ()) -> IO ()
+        finishedOk what a =
+            timeout 10000000 (wait a)
+                >>= \r -> (what, maybe False isRight r) `shouldBe` (what, True)
+    it
+        "a block committed at any moment of a read of the held point waits for the read, which answers the point it started at"
+        $ withChain
+        $ \hook rig -> do
+            (accesses, first) <- counting hook (asked rig)
+            atStart <- answered first
+            answerAt atStart `shouldBe` AtPoint tip
+            accesses `shouldSatisfy` (>= 6)
+            forM_ [1 .. accesses] $ \at -> do
+                Around during inside written <-
+                    writingAround hook at (leave rig) (asked rig)
+                (at, inside) `shouldBe` (at, False)
+                (at, during) `shouldBe` (at, Right atStart)
+                (at, isRight written) `shouldBe` (at, True)
+                atTipOf rig `shouldReturn` Right (AtPoint next)
+                hold rig
+    it
+        "a point left and held again during a read of it waits for the read, which answers the point it started at"
+        $ withChain
+        $ \hook rig -> do
+            (accesses, first) <- counting hook (asked rig)
+            atStart <- answered first
+            forM_ [1 .. accesses] $ \at -> do
+                Around during inside written <-
+                    writingAround hook at (leave rig >> hold rig) (asked rig)
+                (at, inside) `shouldBe` (at, False)
+                (at, during) `shouldBe` (at, Right atStart)
+                (at, isRight written) `shouldBe` (at, True)
+                atTipOf rig `shouldReturn` Right (AtPoint tip)
+    it
+        "a block whose publication is still to come when the read returns is not ahead of the read, and its age counts from its publication"
+        $ withChain
+        $ \hook rig -> do
+            (accesses, first) <- counting hook (asked rig)
+            atStart <- answered first
+            forM_ [1 .. accesses] $ \at -> do
+                released <- newIORef False
+                writeIORef (rgClock rig) 1000
+                writeIORef (rgGate rig) (waitUntil released)
+                let finished = do
+                        answer <- asked rig
+                        writeIORef (rgClock rig) 1100
+                        writeIORef released True
+                        pure answer
+                Around during inside written <-
+                    writingAround hook at (leave rig) finished
+                (at, inside) `shouldBe` (at, False)
+                (at, during) `shouldBe` (at, Right atStart)
+                (at, isRight written) `shouldBe` (at, True)
+                writeIORef (rgClock rig) 1107
+                one <- held rig
+                (at, heldPoint one, heldSinceMoved one)
+                    `shouldBe` (at, next, 7)
+                writeIORef (rgGate rig) (pure ())
+                hold rig
+    it
+        "a commit waits for a read of the held point that is open, and goes on once that read is cancelled"
+        $ withChain
+        $ \hook rig -> withOpenRead hook rig $ \reader _ -> do
+            writer <- async (try @SomeException (leave rig))
+            stillWaiting "the commit while the read is open" writer
+            cancel reader
+            finishedOk "the commit after the read was cancelled" writer
+            atTipOf rig `shouldReturn` Right (AtPoint next)
+    it
+        "a commit waiting for an open read is not overtaken by the reads of the held point that come after it, nor held up by the reads at the tip"
+        $ withChain
+        $ \hook rig -> withOpenRead hook rig $ \reader release -> do
+            writer <- async (try @SomeException (leave rig))
+            stillWaiting "the commit while the read is open" writer
+            timeout 10000000 (atTipOf rig)
+                `shouldReturn` Just (Right (AtPoint tip))
+            later <- async (asked rig)
+            stillWaiting "a later read of the held point" later
+            release
+            first <- wait reader >>= answered
+            answerAt first `shouldBe` AtPoint tip
+            finishedOk "the commit after the read returned" writer
+            timeout 10000000 (wait later)
+                `shouldReturn` Just
+                    ( Left
+                        ( RefuseUnavailablePoint
+                            (UnavailablePointRefusal net tip)
+                        )
+                    )
+    it
+        "a commit cancelled while it waits for an open read does not hold back the reads that come after"
+        $ withChain
+        $ \hook rig -> withOpenRead hook rig $ \reader release -> do
+            writer <- async (try @SomeException (leave rig))
+            stillWaiting "the commit while the read is open" writer
+            cancel writer
+            other <- timeout 10000000 (asked rig)
+            fmap (fmap answerAt) other `shouldBe` Just (Right (AtPoint tip))
+            release
+            first <- wait reader >>= answered
+            answerAt first `shouldBe` AtPoint tip
+            atTipOf rig `shouldReturn` Right (AtPoint tip)
+    it
+        "the held point and its age come from one moment: a read of them while a commit is publishing waits for the publication"
+        $ withChain
+        $ \_ rig -> do
+            released <- newIORef False
+            writeIORef (rgClock rig) 1000
+            writerId <- newEmptyMVar
+            -- only the commit is held back, not the read that is made meanwhile
+            writeIORef (rgGate rig) $ do
+                me <- myThreadId
+                writing <- readMVar writerId
+                when (me == writing) (waitUntil released)
+            writer <- async (try @SomeException (leave rig))
+            putMVar writerId (asyncThreadId writer)
+            -- the block is committed and its publication is held back
+            let committed =
+                    storeRead (rgStore rig) Trees.tipPoint >>= \seen ->
+                        if fmap chainPoint seen == Just next
+                            then pure ()
+                            else threadDelay 1000 >> committed
+            timeout 10000000 committed
+                >>= maybe (fail "the commit never reached the store") pure
+            asking <-
+                async
+                    ( providerPoints (rgProvider rig) (PointsRequest net)
+                    )
+            stillWaiting
+                "the read of the held point during the publication"
+                asking
+            writeIORef (rgClock rig) 1100
+            writeIORef released True
+            finishedOk "the commit" writer
+            answer <-
+                timeout 10000000 (wait asking)
+                    >>= maybe (fail "the read never returned") answered
+            fmap
+                (\one -> (heldPoint one, heldSinceMoved one))
+                (answerValue answer)
+                `shouldBe` [(next, 0)]
 
 -- Refusals --------------------------------------------------------------
 
@@ -895,7 +1077,7 @@ profileAndCursor template = describe "profile, served network and the held point
                     , ("a late seed", lateSeed)
                     ]
                     $ \(name, write) -> forM_ [1 .. accesses] $ \at -> do
-                        during <- writingDuring hook at write asked
+                        Around during _ _ <- writingAround hook at write asked
                         (name, at, fmap answerAt during)
                             `shouldBe` (name, at, Right (AtPoint tip))
                 -- and the age of the point goes on from the block
@@ -924,30 +1106,7 @@ profileAndCursor template = describe "profile, served network and the held point
                 `shouldReturn` Just (Left ThreadKilled)
             windowOpen shutter `shouldReturn` False
     it
-        "a read at the held point is refused when the point was left during the read, and when it was left and held again, at any moment of the read"
-        $ do
-            hook <- newHook
-            withRigHooked hook $ \rig -> do
-                mapM_ (runEvent (rgDriver rig) . fst) (prBefore chain)
-                let tip = tipPoint (prTip chain)
-                    asked = readOutputs rig (AtPoint tip) (addressQuery 0)
-                    leave = followBlock (rgDriver rig) (prNext chain)
-                    hold = rollBackTo (rgDriver rig) (prTip chain)
-                    refusedPoint = \case
-                        Left (RefuseUnavailablePoint _) -> True
-                        _ -> False
-                (accesses, _) <- counting hook asked
-                accesses `shouldSatisfy` (>= 6)
-                forM_
-                    [ ("left" :: String, leave, hold)
-                    , ("left and held again", leave >> hold, pure ())
-                    ]
-                    $ \(name, write, restore) -> forM_ [1 .. accesses] $ \at -> do
-                        during <- writingDuring hook at write asked
-                        restore
-                        (name, at, refusedPoint during) `shouldBe` (name, at, True)
-    it
-        "a move whose publication is met by a cancellation is still counted and dated"
+        "a move whose publication is met by a cancellation is still dated"
         $ do
             hook <- newHook
             withRigHooked hook $ \rig -> do
