@@ -596,6 +596,11 @@ exclusion template = describe "a read of the held point and a commit of the stor
         leave rig = followBlock (rgDriver rig) (prNext chain)
         hold rig = rollBackTo (rgDriver rig) (prTip chain)
         asked rig = readOutputs rig (AtPoint tip) (addressQuery 0)
+        -- the read, and the point the store held when it returned
+        observed rig = do
+            answer <- asked rig
+            stored <- fmap chainPoint <$> storeRead (rgStore rig) Trees.tipPoint
+            pure (answer, stored)
         atTipOf rig = fmap answerAt <$> readOutputs rig AtTip (addressQuery 0)
         withChain action = do
             hook <- newHook
@@ -640,11 +645,11 @@ exclusion template = describe "a read of the held point and a commit of the stor
             answerAt atStart `shouldBe` AtPoint tip
             accesses `shouldSatisfy` (>= 6)
             forM_ [1 .. accesses] $ \at -> do
-                Around during inside written <-
-                    writingAround hook at (leave rig) (asked rig)
+                Around (during, stored) inside <-
+                    writingAround hook at (leave rig) (observed rig)
                 (at, inside) `shouldBe` (at, False)
-                (at, during) `shouldBe` (at, Right atStart)
-                (at, isRight written) `shouldBe` (at, True)
+                (at, during, stored)
+                    `shouldBe` (at, Right atStart, Just tip)
                 atTipOf rig `shouldReturn` Right (AtPoint next)
                 hold rig
     it
@@ -654,11 +659,11 @@ exclusion template = describe "a read of the held point and a commit of the stor
             (accesses, first) <- counting hook (asked rig)
             atStart <- answered first
             forM_ [1 .. accesses] $ \at -> do
-                Around during inside written <-
-                    writingAround hook at (leave rig >> hold rig) (asked rig)
+                Around (during, stored) inside <-
+                    writingAround hook at (leave rig >> hold rig) (observed rig)
                 (at, inside) `shouldBe` (at, False)
-                (at, during) `shouldBe` (at, Right atStart)
-                (at, isRight written) `shouldBe` (at, True)
+                (at, during, stored)
+                    `shouldBe` (at, Right atStart, Just tip)
                 atTipOf rig `shouldReturn` Right (AtPoint tip)
     it
         "a block whose publication is still to come when the read returns is not ahead of the read, and its age counts from its publication"
@@ -671,20 +676,39 @@ exclusion template = describe "a read of the held point and a commit of the stor
                 writeIORef (rgClock rig) 1000
                 writeIORef (rgGate rig) (waitUntil released)
                 let finished = do
-                        answer <- asked rig
+                        answer <- observed rig
                         writeIORef (rgClock rig) 1100
                         writeIORef released True
                         pure answer
-                Around during inside written <-
+                Around (during, stored) inside <-
                     writingAround hook at (leave rig) finished
                 (at, inside) `shouldBe` (at, False)
-                (at, during) `shouldBe` (at, Right atStart)
-                (at, isRight written) `shouldBe` (at, True)
+                (at, during, stored)
+                    `shouldBe` (at, Right atStart, Just tip)
                 writeIORef (rgClock rig) 1107
                 one <- held rig
                 (at, heldPoint one, heldSinceMoved one)
                     `shouldBe` (at, next, 7)
                 writeIORef (rgGate rig) (pure ())
+                hold rig
+    it
+        "a block committed during the read whose publication then fails is not in the store when the read returns, which answers the point it started at"
+        $ withChain
+        $ \hook rig -> do
+            (accesses, first) <- counting hook (asked rig)
+            atStart <- answered first
+            forM_ [1 .. accesses] $ \at -> do
+                writeIORef (rgGate rig) (throwIO ReadFailed)
+                Around (during, stored) inside <-
+                    writingAround
+                        hook
+                        at
+                        (void (try @ReadFailed (leave rig)))
+                        (observed rig)
+                writeIORef (rgGate rig) (pure ())
+                (at, during, stored)
+                    `shouldBe` (at, Right atStart, Just tip)
+                (at, inside) `shouldBe` (at, False)
                 hold rig
     it
         "a commit waits for a read of the held point that is open, and goes on once that read is cancelled"
@@ -1077,7 +1101,7 @@ profileAndCursor template = describe "profile, served network and the held point
                     , ("a late seed", lateSeed)
                     ]
                     $ \(name, write) -> forM_ [1 .. accesses] $ \at -> do
-                        Around during _ _ <- writingAround hook at write asked
+                        Around during _ <- writingAround hook at write asked
                         (name, at, fmap answerAt during)
                             `shouldBe` (name, at, Right (AtPoint tip))
                 -- and the age of the point goes on from the block

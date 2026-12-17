@@ -23,13 +23,11 @@ module Provider.Interleave
 
 import Control.Concurrent.Async
     ( async
-    , poll
     , wait
     , waitCatch
     , withAsync
     )
-import Control.Exception (SomeException, try)
-import Control.Monad (forM_, void, when)
+import Control.Monad (forM_, when)
 import Data.IORef
     ( IORef
     , atomicModifyIORef'
@@ -153,41 +151,40 @@ writingDuring Hook{hookCount, hookAt} at write action = do
                     pure
 
 {- | What a read did with a write scheduled inside it: the answer of the
-read, whether the write had finished by the time the read returned, and
-how the write ended.
+read, and whether the write had finished by the time the read returned,
+as the read itself saw it.
 -}
 data Around a = Around
     { arRead :: a
     , arFinishedInRead :: Bool
-    , arWrite :: Either SomeException ()
     }
 
--- | The microseconds a read gives a write it may be holding up, to commit.
+-- | The microseconds a read gives a write it may be holding up, to end.
 settle :: Int
 settle = 200000
 
 {- | Run the read with the write started on its own thread just before its
 n-th access. The read waits a moment ('settle') for the write to end and
-goes on whether it ended or not; the write is waited for after the read
-has returned. The answer says if the write finished while the read was
-open.
+goes on whether it ended or not, and notes there, inside the read,
+which. The write is waited for after the read has returned, and what it
+throws is thrown here.
 -}
 writingAround :: Hook -> Int -> IO () -> IO a -> IO (Around a)
 writingAround Hook{hookCount, hookAt} at write action = do
     writeIORef hookCount 0
     started <- newIORef Nothing
+    finishedInRead <- newIORef False
     writeIORef hookAt . Just . (,) at $ do
-        writer <- async (try write)
+        writer <- async write
         writeIORef started (Just writer)
-        void (timeout settle (waitCatch writer))
+        timeout settle (waitCatch writer)
+            >>= writeIORef finishedInRead . isJust
     result <- action
     left <- readIORef hookAt
     when (isJust left) $ fail "the read never reached the write"
     writer <-
         readIORef started
             >>= maybe (fail "the write was never started") pure
-    finished <- isJust <$> poll writer
-    written <-
-        timeout 10000000 (wait writer)
-            >>= maybe (fail "the write did not end after the read returned") pure
-    pure (Around result finished written)
+    timeout 10000000 (wait writer)
+        >>= maybe (fail "the write did not end after the read returned") pure
+    Around result <$> readIORef finishedInRead
