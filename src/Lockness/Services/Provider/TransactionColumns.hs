@@ -27,6 +27,7 @@ module Lockness.Services.Provider.TransactionColumns
       -- * Rows
     , TransactionLocation (..)
     , TransactionInverse (..)
+    , transactionInversePrism
     ) where
 
 import Control.Lens (Prism', prism')
@@ -150,6 +151,13 @@ txIdPrism = prismOf (putHash . unTxId) (TxId <$> getHash)
 
 bytesPrism :: Prism' ByteString ByteString
 bytesPrism = prism' id Just
+
+{- | The inverse of one block as it is stored in the rollback record: the
+identifiers, 32 bytes each, one after another.
+-}
+transactionInversePrism :: Prism' ByteString TransactionInverse
+transactionInversePrism =
+    prism' (BS.concat . fmap unTxId . inverseTxIds) (const Nothing)
 
 {- | The slot, the header hash, the position and the validity flag, in
 fixed width: 8, 32, 4 and 1 bytes.

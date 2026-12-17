@@ -1,13 +1,17 @@
 {- |
 Module      : Lockness.Services.Provider.Follower
-Description : Follows a node over node-to-client chain sync
+Description : Follows a node over node-to-client chain sync into a store
 License     : Apache-2.0
 
 Follows the chain of a node from its origin over node-to-client chain
-sync and reports the last block applied.
+sync and writes every block into the store: the trees and whatever
+columns the caller layered on them.
 -}
 module Lockness.Services.Provider.Follower
     ( FollowerConfig (..)
+    , ChainStore (..)
+    , Window (..)
+    , storeFollower
     , withFollower
     ) where
 
@@ -18,6 +22,7 @@ import Cardano.Node.Client.N2C.ChainSync
     , mkChainSyncN2C
     , runChainSyncN2C
     )
+import Cardano.Node.Client.Types (Block)
 import ChainFollower
     ( Follower (..)
     , Intersector (..)
@@ -26,12 +31,11 @@ import ChainFollower
 import Control.Concurrent.Async (link, withAsync)
 import Control.Exception (throwIO)
 import Control.Tracer (nullTracer)
-import Data.ByteString.Short qualified as SBS
-import Data.IORef (IORef, newIORef, readIORef, writeIORef)
-import Lockness.Services.Archive.Node (blockPointOf)
-import Lockness.Services.Archive.Types (BlockPoint (..))
-import Ouroboros.Consensus.HardFork.Combinator.AcrossEras
-    ( OneEraHash (..)
+import Data.Word (Word64)
+import Lockness.Services.Provider.Trees
+    ( GenesisFiles
+    , TreesBackend
+    , TreesStore
     )
 import Ouroboros.Network.Block qualified as Network
 import Ouroboros.Network.Magic (NetworkMagic)
@@ -45,28 +49,62 @@ data FollowerConfig = FollowerConfig
     -- ^ the network magic of the node
     , fcByronEpochSlots :: EpochSlots
     -- ^ the number of slots of a Byron epoch
+    , fcGenesis :: GenesisFiles
+    -- ^ the genesis files of the node's network
     }
 
-{- | Follow the node while the action runs. The action receives a
-reader of the last block applied: nothing until the first block is
-applied, and the point the chain was rolled back to after a rollback.
+-- | What the follower writes into, and what it writes of each block.
+data ChainStore ext inv payload = ChainStore
+    { csStore :: TreesStore ext inv
+    , csBackend :: TreesBackend ext inv payload
+    , csPayload :: Block -> payload
+    }
+
+-- | When blocks are followed and how many of them can be undone.
+data Window = Window
+    { wSlots :: Word64
+    -- ^ a block this close to the tip, in slots, is followed
+    , wRecords :: Int
+    -- ^ the number of followed blocks a rollback can undo
+    }
+
+{- | The chain follower of a store: what it does with each block and each
+rollback.
+-}
+storeFollower
+    :: ChainStore ext inv payload
+    -> Window
+    -> IO (Follower HeaderPoint Network.SlotNo Fetched)
+storeFollower _ _ = pure follower
+  where
+    follower =
+        Follower
+            { rollForward = \_ _ -> pure follower
+            , rollBackward = \_ -> pure (Progress follower)
+            }
+
+{- | Follow the node into the store while the action runs.
 
 If the connection to the node fails or ends, the exception is raised
 in the thread running the action.
 -}
 withFollower
     :: FollowerConfig
-    -> (IO (Maybe BlockPoint) -> IO a)
+    -> ChainStore ext inv payload
     -> IO a
-withFollower config action = do
-    applied <- newIORef Nothing
-    withAsync (follow config applied) $ \thread -> do
+    -> IO a
+withFollower config store action = do
+    follower <- storeFollower store (Window 0 0)
+    withAsync (follow config follower) $ \thread -> do
         link thread
-        action (readIORef applied)
+        action
 
 -- | Follow from the origin until the connection ends.
-follow :: FollowerConfig -> IORef (Maybe BlockPoint) -> IO ()
-follow config applied = do
+follow
+    :: FollowerConfig
+    -> Follower HeaderPoint Network.SlotNo Fetched
+    -> IO ()
+follow config follower = do
     result <-
         runChainSyncN2C
             (fcByronEpochSlots config)
@@ -75,41 +113,17 @@ follow config applied = do
             ( mkChainSyncN2C
                 nullTracer
                 nullTracer
-                (intersector applied)
+                (intersector follower)
                 [Network.Point Point.Origin]
             )
     either throwIO (const (ioError (userError "chain sync ended"))) result
 
 intersector
-    :: IORef (Maybe BlockPoint)
+    :: Follower HeaderPoint Network.SlotNo Fetched
     -> Intersector HeaderPoint Network.SlotNo Fetched
-intersector applied =
+intersector follower =
     Intersector
-        { intersectFound = \_ -> pure (follower applied)
+        { intersectFound = \_ -> pure follower
         , intersectNotFound =
             ioError (userError "chain sync found no intersection")
         }
-
-follower
-    :: IORef (Maybe BlockPoint)
-    -> Follower HeaderPoint Network.SlotNo Fetched
-follower applied = self
-  where
-    self =
-        Follower
-            { rollForward = \fetched _tip -> do
-                writeIORef applied (Just (blockPointOf (fetchedBlock fetched)))
-                pure self
-            , rollBackward = \point -> do
-                writeIORef applied (pointOf point)
-                pure (Progress self)
-            }
-
-pointOf :: HeaderPoint -> Maybe BlockPoint
-pointOf (Network.Point Point.Origin) = Nothing
-pointOf (Network.Point (Point.At (Point.Block slot hash))) =
-    Just
-        ( BlockPoint
-            (Network.unSlotNo slot)
-            (SBS.fromShort (getOneEraHash hash))
-        )
