@@ -10,7 +10,7 @@ accepted everything would fail the cases that change one thing.
 -}
 module Provider.EvidenceSpec (spec) where
 
-import CSMT.Hashes (Hash (..), parseProof)
+import CSMT.Hashes (Hash (..), parseProof, renderProof)
 import CSMT.Proof.Insertion (InclusionProof (..), ProofStep (..))
 import Control.Monad (forM_)
 import Data.ByteString (ByteString)
@@ -19,10 +19,14 @@ import Data.List (sortOn)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Lockness.Seam.Objects
 import Lockness.Services.Provider.Evidence
-import Lockness.Services.Provider.Trees (ProvenOutput (..))
+import Lockness.Services.Provider.Material (referenceOfInput)
+import Lockness.Services.Provider.Trees
+    ( ProvenOutput (..)
+    , verifyOutput
+    )
 import Provider.Blocks (addressBytes, loadTemplate)
 import Provider.Chain
 import Provider.Driver (referenceAnswer, referenceRoots)
@@ -87,6 +91,11 @@ normalised p =
     go left (s : rest) =
         let taken = min (stepConsumed s) left
          in s{stepConsumed = taken} : go (left - taken) rest
+
+-- | The one element of a list that must have exactly one.
+only :: [a] -> IO a
+only [x] = pure x
+only xs = fail ("one expected, found " <> show (length xs))
 
 at :: Int -> (a -> a) -> [a] -> [a]
 at n f xs = [if i == n then f x else x | (i, x) <- zip [0 ..] xs]
@@ -219,6 +228,85 @@ spec = do
                 foreignProof `shouldNotBe` treeProof (anEvidence answer !! 1)
                 check alone `shouldBe` Right (Just rootOfOther)
                 check mixed `shouldBe` Left (EntryRefused 1 RootsDisagree)
+        it
+            "refuses the proof of another leaf written under the requested key, even against the root of the tree that holds that other leaf"
+            $ do
+                let carrying =
+                        Map.filter (isJust . uAsset) (mUnspent model)
+                    soloOf k =
+                        let held = take 1 (drop k (Map.toList carrying))
+                         in ( model{mUnspent = Map.fromList held}
+                            , [uAddress u | (_, u) <- held]
+                            )
+                Map.size carrying `shouldSatisfy` (>= 2)
+                let (modelX, addressesX) = soloOf 0
+                    (modelY, addressesY) = soloOf 1
+                (rootX, _, answerX) <- fromModel modelX (sum addressesX)
+                (_, _, answerY) <- fromModel modelY (sum addressesY)
+                OutputEntry _ outputX <- only (anEntries answerX)
+                OutputEntry inputY _ <- only (anEntries answerY)
+                evidenceX <- only (anEvidence answerX)
+                evidenceY <- only (anEvidence answerY)
+                let Proof renderedX = treeProof evidenceX
+                    Proof renderedY = treeProof evidenceY
+                    parsed rendered =
+                        fromMaybe (error "the proof does not read") (parseProof rendered)
+                    proofX = parsed renderedX
+                    proofY = parsed renderedY
+                    -- the leaf of the first, claimed under the key of the second:
+                    -- no step, the jump of the root still the first's key
+                    forgedProof = proofX{proofKey = proofKey proofY}
+                    forged =
+                        answerX
+                            { anAddress = anAddress answerY
+                            , anEntries = [OutputEntry inputY outputX]
+                            , anEvidence =
+                                [evidenceX{treeProof = Proof (renderProof forgedProof)}]
+                            }
+                checkAgainst rootX answerX `shouldBe` Right ()
+                proofSteps proofX `shouldBe` []
+                proofRootJump forgedProof
+                    `shouldNotBe` take (length (proofRootJump forgedProof)) (proofKey forgedProof)
+                check forged `shouldBe` Left (EntryRefused 0 KeyMismatch)
+                checkAgainst rootX forged
+                    `shouldBe` Left (EntryRefused 0 KeyMismatch)
+                -- the check the store makes of its own outputs refuses it too
+                let Output bytesX = outputX
+                    Address addressX = anAddress answerX
+                    Address addressY = anAddress answerY
+                    ownOutput input bytes rendered =
+                        ProvenOutput (referenceOfInput input) bytes (Just rendered)
+                inputX <- case anEntries answerX of
+                    OutputEntry input _ : _ -> pure input
+                    [] -> fail "no entry"
+                verifyOutput
+                    addressX
+                    (Just (Hash rootX))
+                    (ownOutput inputX bytesX renderedX)
+                    `shouldBe` True
+                verifyOutput
+                    addressY
+                    (Just (Hash rootX))
+                    (ownOutput inputY bytesX (renderProof forgedProof))
+                    `shouldBe` False
+        it
+            "names the first entry that fails, in entry order, whatever a later entry is"
+            $ do
+                (_, _, answer) <- fromModel model 0
+                (_, _, stranger) <- fromModel other 0
+                first <- only (take 1 (anEvidence answer))
+                let evidence = anEvidence answer
+                    foreignProof = treeProof (anEvidence stranger !! 1)
+                    -- a third entry that is badly formed, after one that is
+                    -- well formed but computes another root
+                    changed =
+                        answer
+                            { anEntries = anEntries answer <> take 1 (anEntries answer)
+                            , anEvidence =
+                                at 1 (\e -> e{treeProof = foreignProof}) evidence
+                                    <> [first{treeKind = TreeAssetMembership}]
+                            }
+                check changed `shouldBe` Left (EntryRefused 1 RootsDisagree)
         it
             "refuses a witness that is missing, longer, shorter, reordered, of another kind, malformed or with unlike partner roots"
             $ do

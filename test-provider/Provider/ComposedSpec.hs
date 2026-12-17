@@ -42,7 +42,6 @@ import ChainFollower.Backend
     , Restoring (..)
     )
 import ChainFollower.Rollbacks.Types (RollbackPoint (..))
-import Control.Concurrent.Async (wait, withAsync)
 import Control.Exception
     ( Exception
     , SomeException
