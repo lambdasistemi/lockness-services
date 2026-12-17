@@ -14,6 +14,7 @@ PATH, as in that library.
 module Main (main) where
 
 import CSMT.Hashes (Hash (..), parseProof)
+import CSMT.Proof.Insertion (InclusionProof (..), ProofStep (..))
 import Cardano.Chain.Slotting (EpochSlots (..))
 import Cardano.Crypto.DSIGN
     ( Ed25519DSIGN
@@ -694,8 +695,23 @@ lastHolderAddress :: ByteString
 lastHolderAddress =
     serialiseAddr (enterpriseAddr (keyHashFromSignKey holderThree))
 
+{- | A proof with each step consuming no more bits than the key has left,
+which is what a step that asks for more is read as: the same proof.
+-}
+normalised :: InclusionProof Hash -> InclusionProof Hash
+normalised p =
+    p
+        { proofSteps =
+            go (length (proofKey p) - length (proofRootJump p)) (proofSteps p)
+        }
+  where
+    go _ [] = []
+    go left (s : rest) =
+        let taken = min (stepConsumed s) left
+         in s{stepConsumed = taken} : go (left - taken) rest
+
 {- | Every way to change one byte of the proof that leaves a proof that
-still reads.
+still reads and says something else.
 -}
 changedProofs :: Seam.TreeEvidence -> [Seam.TreeEvidence]
 changedProofs evidence =
@@ -705,7 +721,9 @@ changedProofs evidence =
             BS.take n original
                 <> BS.singleton (BS.index original n + 1)
                 <> BS.drop (n + 1) original
-    , Just _ <- [parseProof changed]
+    , Just read' <- [parseProof changed]
+    , Just first <- [parseProof original]
+    , normalised read' /= normalised first
     ]
   where
     Seam.Proof original = Seam.treeProof evidence
