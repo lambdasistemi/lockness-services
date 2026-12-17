@@ -151,12 +151,13 @@ writingDuring Hook{hookCount, hookAt} at write action = do
                     pure
 
 {- | What a read did with a write scheduled inside it: the answer of the
-read, and whether the write had finished by the time the read returned,
-as the read itself saw it.
+read, whether the write had finished and what the store showed when the
+read had given the write its moment, both as the read itself saw them.
 -}
-data Around a = Around
+data Around a s = Around
     { arRead :: a
     , arFinishedInRead :: Bool
+    , arSeen :: s
     }
 
 -- | The microseconds a read gives a write it may be holding up, to end.
@@ -165,20 +166,23 @@ settle = 200000
 
 {- | Run the read with the write started on its own thread just before its
 n-th access. The read waits a moment ('settle') for the write to end and
-goes on whether it ended or not, and notes there, inside the read,
-which. The write is waited for after the read has returned, and what it
-throws is thrown here.
+goes on whether it ended or not, and notes there, inside the read, which,
+and what the given observation of the store shows then. The write is
+waited for after the read has returned, and what it throws is thrown
+here. Nothing is observed after the read returns.
 -}
-writingAround :: Hook -> Int -> IO () -> IO a -> IO (Around a)
-writingAround Hook{hookCount, hookAt} at write action = do
+writingAround :: Hook -> Int -> IO () -> IO s -> IO a -> IO (Around a s)
+writingAround Hook{hookCount, hookAt} at write observe action = do
     writeIORef hookCount 0
     started <- newIORef Nothing
     finishedInRead <- newIORef False
+    seen <- newIORef Nothing
     writeIORef hookAt . Just . (,) at $ do
         writer <- async write
         writeIORef started (Just writer)
         timeout settle (waitCatch writer)
             >>= writeIORef finishedInRead . isJust
+        observe >>= writeIORef seen . Just
     result <- action
     left <- readIORef hookAt
     when (isJust left) $ fail "the read never reached the write"
@@ -187,4 +191,8 @@ writingAround Hook{hookCount, hookAt} at write action = do
             >>= maybe (fail "the write was never started") pure
     timeout 10000000 (wait writer)
         >>= maybe (fail "the write did not end after the read returned") pure
-    Around result <$> readIORef finishedInRead
+    finished <- readIORef finishedInRead
+    readIORef seen
+        >>= maybe
+            (fail "the store was not observed inside the read")
+            (pure . Around result finished)
