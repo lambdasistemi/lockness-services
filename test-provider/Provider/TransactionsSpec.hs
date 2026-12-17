@@ -281,8 +281,9 @@ undecodableValues = describe "stored values that cannot be read" $ do
             forM_ (take 1 stored) $ \key -> runRaw raw (remove RawBytes key)
             lookupAll runner >>= oneBroken
     it
-        "no-absence-from-decode-failure: the bytes of a transaction without its location are an error, not a missing transaction" $
-        withDisk $ \runner raw -> do
+        "no-absence-from-decode-failure: the bytes of a transaction without its location are an error, not a missing transaction"
+        $ withDisk
+        $ \runner raw -> do
             _ <- runIn runner (applyTransactions (blockFacts block))
             located <- runRaw raw (rawKeys RawLocation)
             length located `shouldBe` 2
