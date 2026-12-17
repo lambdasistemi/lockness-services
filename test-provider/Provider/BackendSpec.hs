@@ -1064,157 +1064,158 @@ unavailableWith = \case
 blockBytes :: HeaderTemplate -> Spec
 blockBytes template =
     describe
-        "an output is served only as the block that created it carries it" $ do
-        -- every output carries an asset, so the asset tree has a root and no
-        -- refusal below can be for want of one
-        let plain = outputAt 0 2000000 (Just 0)
-            written = outputAt 0 4000000 (Just 0)
-            widened = widen written
-            elsewhere = outputAt 1 3000000 (Just 0)
-            body fee spent outs =
-                Body
-                    { bdInputs = spent
-                    , bdOutputs = outs
-                    , bdFee = fee
-                    , bdValid = True
-                    , bdCollateral = []
-                    , bdCollateralReturn = Nothing
-                    }
-            mixed = body 1 [] [plain, widened, elsewhere]
-            mixedId = builtTransactionId mixed
-            first = buildBlock template 0 1 Nothing [mixed]
-            spendsWidened =
-                body 2 [referenceBytes mixedId 1] [outputAt 1 1000000 (Just 0)]
-            second =
-                buildBlock template 1 2 (Just (btHash first)) [spendsWidened]
-            tipOf b = chainPoint (Archive.BlockPoint (btSlot b) (btHash b))
-            input = TxInput (TxId mixedId)
-            accepted rig address expected = do
-                got <- readOutputs rig AtTip (addressQuery address) >>= answered
-                answerValue got `shouldBe` expected
-                verifyOutputs
-                    (Address (addressBytes address))
-                    (answerValue got)
-                    (answerWitness got)
-                    `shouldSatisfy` either (const False) isJust
-        it
-            "an output the ledger would write shorter than its block does is stored as the shorter bytes, so the two differ"
-            $ withRig
-            $ \rig -> do
-                widened `shouldNotBe` written
-                followBlock (rgDriver rig) first
-                held <- snAddress <$> readSnapshot (rgStore rig) (addressBytes 0) []
-                case held of
-                    Right AddressReads{arOutputs} ->
-                        sort [(poReference o, poBytes o) | o <- arOutputs]
-                            `shouldBe` sort
-                                [ (referenceBytes mixedId 0, plain)
-                                , (referenceBytes mixedId 1, written)
-                                ]
-                    Left refusal -> expectationFailure (show refusal)
-        it
-            "with an asset tree that has a root, an address whose outputs are the block's own is answered with the block's bytes and proofs that verify"
-            $ withRig
-            $ \rig -> do
-                let own = buildBlock template 0 1 Nothing [body 1 [] [plain, elsewhere]]
-                    ownId = builtTransactionId (body 1 [] [plain, elsewhere])
-                followBlock (rgDriver rig) own
-                accepted
-                    rig
-                    0
-                    [OutputEntry (TxInput (TxId ownId) 0) (Output plain)]
-                accepted
-                    rig
-                    1
-                    [OutputEntry (TxInput (TxId ownId) 1) (Output elsewhere)]
-        it
-            "an address holding an output stored in another form than its block carries it is refused whole as unavailable, naming that output alone: no output is dropped and the stored bytes are not served"
-            $ withRig
-            $ \rig -> do
-                followBlock (rgDriver rig) first
-                forM_ [AtTip, AtPoint (tipOf first)] $ \at -> do
-                    answer <- readOutputs rig at (addressQuery 0)
-                    case unavailableWith answer of
-                        Just reason -> do
-                            reason `shouldSatisfy` T.isInfixOf (inputNamed mixedId 1)
-                            reason `shouldNotSatisfy` T.isInfixOf (inputNamed mixedId 0)
-                        Nothing -> expectationFailure (show answer)
-        it
-            "an address of the same transaction whose outputs are all the block's own is answered beside the refused one"
-            $ withRig
-            $ \rig -> do
-                followBlock (rgDriver rig) first
-                accepted
-                    rig
-                    1
-                    [OutputEntry (input 2) (Output elsewhere)]
-        it
-            "the address is answered again, with the bytes of the block, once the output stored in another form is spent"
-            $ withRig
-            $ \rig -> do
-                followBlock (rgDriver rig) first
-                followBlock (rgDriver rig) second
-                accepted rig 0 [OutputEntry (input 0) (Output plain)]
-        describe "an output no transaction of the index created" $ do
-            let genesisId = blake2b "genesis"
-                genesisOutput = outputAt 0 1000000 (Just 0)
-                seeds =
-                    [
-                        ( BL.fromStrict (referenceBytes genesisId 0)
-                        , BL.fromStrict genesisOutput
-                        )
-                    ]
-                own = body 1 [] [plain]
-                ownId = builtTransactionId own
-                opening = buildBlock template 0 1 Nothing [own]
-                spendsSeed = body 2 [referenceBytes genesisId 0] [elsewhere]
-                closing =
-                    buildBlock template 1 2 (Just (btHash opening)) [spendsSeed]
+        "an output is served only as the block that created it carries it"
+        $ do
+            -- every output carries an asset, so the asset tree has a root and no
+            -- refusal below can be for want of one
+            let plain = outputAt 0 2000000 (Just 0)
+                written = outputAt 0 4000000 (Just 0)
+                widened = widen written
+                elsewhere = outputAt 1 3000000 (Just 0)
+                body fee spent outs =
+                    Body
+                        { bdInputs = spent
+                        , bdOutputs = outs
+                        , bdFee = fee
+                        , bdValid = True
+                        , bdCollateral = []
+                        , bdCollateralReturn = Nothing
+                        }
+                mixed = body 1 [] [plain, widened, elsewhere]
+                mixedId = builtTransactionId mixed
+                first = buildBlock template 0 1 Nothing [mixed]
+                spendsWidened =
+                    body 2 [referenceBytes mixedId 1] [outputAt 1 1000000 (Just 0)]
+                second =
+                    buildBlock template 1 2 (Just (btHash first)) [spendsWidened]
+                tipOf b = chainPoint (Archive.BlockPoint (btSlot b) (btHash b))
+                input = TxInput (TxId mixedId)
+                accepted rig address expected = do
+                    got <- readOutputs rig AtTip (addressQuery address) >>= answered
+                    answerValue got `shouldBe` expected
+                    verifyOutputs
+                        (Address (addressBytes address))
+                        (answerValue got)
+                        (answerWitness got)
+                        `shouldSatisfy` either (const False) isJust
             it
-                "an address holding a genesis output beside an output of a block is refused whole, naming the genesis output and dropping neither"
+                "an output the ledger would write shorter than its block does is stored as the shorter bytes, so the two differ"
                 $ withRig
                 $ \rig -> do
-                    seedGenesis (rgStore rig) seeds
-                    followBlock (rgDriver rig) opening
-                    answer <- readOutputs rig AtTip (addressQuery 0)
-                    case unavailableWith answer of
-                        Just reason -> do
-                            reason `shouldSatisfy` T.isInfixOf (inputNamed genesisId 0)
-                            reason `shouldNotSatisfy` T.isInfixOf (inputNamed ownId 0)
-                        Nothing -> expectationFailure (show answer)
+                    widened `shouldNotBe` written
+                    followBlock (rgDriver rig) first
+                    held <- snAddress <$> readSnapshot (rgStore rig) (addressBytes 0) []
+                    case held of
+                        Right AddressReads{arOutputs} ->
+                            sort [(poReference o, poBytes o) | o <- arOutputs]
+                                `shouldBe` sort
+                                    [ (referenceBytes mixedId 0, plain)
+                                    , (referenceBytes mixedId 1, written)
+                                    ]
+                        Left refusal -> expectationFailure (show refusal)
             it
-                "the address is answered with the output of the block alone once a block spends the genesis output"
+                "with an asset tree that has a root, an address whose outputs are the block's own is answered with the block's bytes and proofs that verify"
                 $ withRig
                 $ \rig -> do
-                    seedGenesis (rgStore rig) seeds
-                    followBlock (rgDriver rig) opening
-                    followBlock (rgDriver rig) closing
-                    accepted rig 0 [OutputEntry (TxInput (TxId ownId) 0) (Output plain)]
-        describe "a chain none of whose outputs carries an asset" $ do
-            let bare = outputAt 0 2000000 Nothing
-                bareBody = body 1 [] [bare]
-                bareId = builtTransactionId bareBody
-                opening = buildBlock template 0 1 Nothing [bareBody]
+                    let own = buildBlock template 0 1 Nothing [body 1 [] [plain, elsewhere]]
+                        ownId = builtTransactionId (body 1 [] [plain, elsewhere])
+                    followBlock (rgDriver rig) own
+                    accepted
+                        rig
+                        0
+                        [OutputEntry (TxInput (TxId ownId) 0) (Output plain)]
+                    accepted
+                        rig
+                        1
+                        [OutputEntry (TxInput (TxId ownId) 1) (Output elsewhere)]
             it
-                "an address holding an output is refused whole as unavailable for want of an asset root, naming no output"
+                "an address holding an output stored in another form than its block carries it is refused whole as unavailable, naming that output alone: no output is dropped and the stored bytes are not served"
                 $ withRig
                 $ \rig -> do
-                    followBlock (rgDriver rig) opening
-                    answer <- readOutputs rig AtTip (addressQuery 0)
-                    case unavailableWith answer of
-                        Just reason -> do
-                            reason `shouldSatisfy` T.isInfixOf "asset"
-                            reason `shouldNotSatisfy` T.isInfixOf (hexText bareId)
-                        Nothing -> expectationFailure (show answer)
+                    followBlock (rgDriver rig) first
+                    forM_ [AtTip, AtPoint (tipOf first)] $ \at -> do
+                        answer <- readOutputs rig at (addressQuery 0)
+                        case unavailableWith answer of
+                            Just reason -> do
+                                reason `shouldSatisfy` T.isInfixOf (inputNamed mixedId 1)
+                                reason `shouldNotSatisfy` T.isInfixOf (inputNamed mixedId 0)
+                            Nothing -> expectationFailure (show answer)
             it
-                "an address holding none is answered empty, with no witness, since it has nothing to prove"
+                "an address of the same transaction whose outputs are all the block's own is answered beside the refused one"
                 $ withRig
                 $ \rig -> do
-                    followBlock (rgDriver rig) opening
-                    answer <-
-                        readOutputs rig AtTip (addressQuery unusedAddress) >>= answered
-                    answerValue answer `shouldBe` []
-                    answerWitness answer `shouldBe` Nothing
+                    followBlock (rgDriver rig) first
+                    accepted
+                        rig
+                        1
+                        [OutputEntry (input 2) (Output elsewhere)]
+            it
+                "the address is answered again, with the bytes of the block, once the output stored in another form is spent"
+                $ withRig
+                $ \rig -> do
+                    followBlock (rgDriver rig) first
+                    followBlock (rgDriver rig) second
+                    accepted rig 0 [OutputEntry (input 0) (Output plain)]
+            describe "an output no transaction of the index created" $ do
+                let genesisId = blake2b "genesis"
+                    genesisOutput = outputAt 0 1000000 (Just 0)
+                    seeds =
+                        [
+                            ( BL.fromStrict (referenceBytes genesisId 0)
+                            , BL.fromStrict genesisOutput
+                            )
+                        ]
+                    own = body 1 [] [plain]
+                    ownId = builtTransactionId own
+                    opening = buildBlock template 0 1 Nothing [own]
+                    spendsSeed = body 2 [referenceBytes genesisId 0] [elsewhere]
+                    closing =
+                        buildBlock template 1 2 (Just (btHash opening)) [spendsSeed]
+                it
+                    "an address holding a genesis output beside an output of a block is refused whole, naming the genesis output and dropping neither"
+                    $ withRig
+                    $ \rig -> do
+                        seedGenesis (rgStore rig) seeds
+                        followBlock (rgDriver rig) opening
+                        answer <- readOutputs rig AtTip (addressQuery 0)
+                        case unavailableWith answer of
+                            Just reason -> do
+                                reason `shouldSatisfy` T.isInfixOf (inputNamed genesisId 0)
+                                reason `shouldNotSatisfy` T.isInfixOf (inputNamed ownId 0)
+                            Nothing -> expectationFailure (show answer)
+                it
+                    "the address is answered with the output of the block alone once a block spends the genesis output"
+                    $ withRig
+                    $ \rig -> do
+                        seedGenesis (rgStore rig) seeds
+                        followBlock (rgDriver rig) opening
+                        followBlock (rgDriver rig) closing
+                        accepted rig 0 [OutputEntry (TxInput (TxId ownId) 0) (Output plain)]
+            describe "a chain none of whose outputs carries an asset" $ do
+                let bare = outputAt 0 2000000 Nothing
+                    bareBody = body 1 [] [bare]
+                    bareId = builtTransactionId bareBody
+                    opening = buildBlock template 0 1 Nothing [bareBody]
+                it
+                    "an address holding an output is refused whole as unavailable for want of an asset root, naming no output"
+                    $ withRig
+                    $ \rig -> do
+                        followBlock (rgDriver rig) opening
+                        answer <- readOutputs rig AtTip (addressQuery 0)
+                        case unavailableWith answer of
+                            Just reason -> do
+                                reason `shouldSatisfy` T.isInfixOf "asset"
+                                reason `shouldNotSatisfy` T.isInfixOf (hexText bareId)
+                            Nothing -> expectationFailure (show answer)
+                it
+                    "an address holding none is answered empty, with no witness, since it has nothing to prove"
+                    $ withRig
+                    $ \rig -> do
+                        followBlock (rgDriver rig) opening
+                        answer <-
+                            readOutputs rig AtTip (addressQuery unusedAddress) >>= answered
+                        answerValue answer `shouldBe` []
+                        answerWitness answer `shouldBe` Nothing
 
 -- Transactions and the held point while the chain moves -------------------
 
