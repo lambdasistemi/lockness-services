@@ -88,6 +88,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Short qualified as SBS
+import Data.Char (isDigit)
 import Data.IORef
     ( IORef
     , modifyIORef'
@@ -302,8 +303,9 @@ withFollowedProvider socket action = do
                 }
     withSystemTempDirectory "devnet-store" $ \directory ->
         withProviderStore directory $ \store -> do
+            network <- nodeNetwork
             backend <-
-                newBackend servedNetwork (round <$> getMonotonicTime) store
+                newBackend network (round <$> getMonotonicTime) store
             withFollower
                 config
                 (providerChain (backendStore backend))
@@ -475,9 +477,21 @@ answeredAt address snapshot expected =
             map (verifyOutput address root) outputs
                 `shouldBe` map (const True) expected
 
--- | The network the provider serves, which is not the devnet's magic: the seam's network is the provider's own name for it.
-servedNetwork :: Seam.Network
-servedNetwork = Seam.Network 7
+{- | The network the provider serves: the magic the node was started with,
+read from the genesis the node was started from, as the seam names a
+network by its magic.
+-}
+nodeNetwork :: IO Seam.Network
+nodeNetwork = do
+    genesis <- genesisDir
+    text <- BS.readFile (genesis </> "shelley-genesis.json")
+    let (_, rest) = BS.breakSubstring "\"networkMagic\"" text
+        digits =
+            BC.takeWhile isDigit $
+                BC.dropWhile (not . isDigit) (BS.drop 14 rest)
+    case BC.readInteger digits of
+        Just (magic, _) -> pure (Seam.Network (fromInteger magic))
+        Nothing -> fail "the genesis of the node names no network magic"
 
 -- The unique token ----------------------------------------------------
 
@@ -706,6 +720,7 @@ holders written above, never from the path that was walked.
 -}
 walksTokenToMint :: (FilePath, ProviderStore, Seam.Provider) -> IO ()
 walksTokenToMint (socket, store, provider) = do
+    network <- nodeNetwork
     seen <- newIORef (Nothing, Nothing)
     _ <- reach socket store seen 1
     path <- tokenPath <$> genesisFunds socket
@@ -724,7 +739,7 @@ walksTokenToMint (socket, store, provider) = do
                 Capability.SAddressMembership
                 Capability.needSnapshot
             )
-            servedNetwork
+            network
             counted
             $ \reader -> do
                 forM_ path $ \link -> do
@@ -769,6 +784,8 @@ walksTokenToMint (socket, store, provider) = do
                                     named (attempts - 1)
                             Left refusal -> fail (show refusal)
                 read' <- named 50
+                -- what the walk asks of the provider is counted from here
+                writeIORef asked []
                 walked <-
                     walkUniqueToken
                         reader
