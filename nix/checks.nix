@@ -1956,7 +1956,7 @@ let
     };
 in
 let
-  haskellSources = "app src test test-devnet";
+  haskellSources = "app src test test-devnet test-provider";
 
   lintCheck = name: tools: command:
     pkgs.runCommand name { nativeBuildInputs = tools; } ''
@@ -1983,6 +1983,9 @@ in
 
   # The tests run inside the derivation: its log is the evidence.
   archive-tests = haskellChecks.archive-tests;
+
+  # The transaction index against generated chains, real blocks and unreadable values.
+  provider-tests = haskellChecks.provider-tests;
 
   cabal-check = pkgs.runCommand "cabal-check" { nativeBuildInputs = [ lintPkgs.cabal-install ]; } ''
     set -euo pipefail
