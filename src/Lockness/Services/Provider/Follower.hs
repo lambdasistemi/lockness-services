@@ -11,6 +11,8 @@ module Lockness.Services.Provider.Follower
     ( FollowerConfig (..)
     , ChainStore (..)
     , Window (..)
+    , StoreHoldsBlocks (..)
+    , RollbackRefused (..)
     , storeFollower
     , withFollower
     ) where
@@ -23,22 +25,41 @@ import Cardano.Node.Client.N2C.ChainSync
     , runChainSyncN2C
     )
 import Cardano.Node.Client.Types (Block)
+import Cardano.UTxOCSMT.Application.Database.Embed
+    ( EmbeddedColumns (..)
+    , EmbeddedStore (..)
+    )
+import Cardano.UTxOCSMT.Application.Database.Interface
+    ( WithSentinel (..)
+    )
 import ChainFollower
     ( Follower (..)
     , Intersector (..)
     , ProgressOrRewind (..)
     )
+import ChainFollower.Backend (Init (..))
+import ChainFollower.Rollbacks.Store (RollbackResult (..))
+import ChainFollower.Runner (Phase (..), processBlock)
 import Control.Concurrent.Async (link, withAsync)
-import Control.Exception (throwIO)
+import Control.Exception (Exception (..), throwIO)
+import Control.Monad (when)
 import Control.Tracer (nullTracer)
+import Data.GADT.Compare (GCompare)
 import Data.Word (Word64)
 import Lockness.Services.Provider.Trees
-    ( GenesisFiles
+    ( ChainParameters (..)
+    , GenesisFiles
     , TreesBackend
     , TreesStore
+    , holdsBlocks
+    , readChainParameters
+    , seedGenesis
+    , treesBlock
     )
+import Ouroboros.Network.Block (blockPoint)
 import Ouroboros.Network.Block qualified as Network
 import Ouroboros.Network.Magic (NetworkMagic)
+import Ouroboros.Network.Point (WithOrigin (At))
 import Ouroboros.Network.Point qualified as Point
 
 -- | Where the node is and how its chain is read.
@@ -68,33 +89,103 @@ data Window = Window
     -- ^ the number of followed blocks a rollback can undo
     }
 
+-- | The store holds blocks already; following does not resume.
+data StoreHoldsBlocks = StoreHoldsBlocks
+    deriving stock (Eq, Show)
+
+instance Exception StoreHoldsBlocks where
+    displayException StoreHoldsBlocks =
+        "the store already holds blocks and following does not resume; \
+        \start from an empty store"
+
+-- | A rollback asked for blocks the store can no longer take back.
+newtype RollbackRefused = RollbackRefused HeaderPoint
+    deriving stock (Eq, Show)
+
+instance Exception RollbackRefused where
+    displayException (RollbackRefused point) =
+        "the store cannot roll back to " <> show point
+
 {- | The chain follower of a store: what it does with each block and each
-rollback.
+rollback. Every block is one transaction over every column of the store;
+a followed block leaves a record that one rollback undoes it with. A
+rollback the store cannot carry out in full raises.
 -}
 storeFollower
-    :: ChainStore ext inv payload
+    :: (GCompare ext)
+    => ChainStore ext inv payload
     -> Window
     -> IO (Follower HeaderPoint Network.SlotNo Fetched)
-storeFollower _ _ = pure follower
+storeFollower ChainStore{csStore, csBackend, csPayload} window = do
+    resumed <- storeRead csStore holdsBlocks
+    when resumed $ throwIO StoreHoldsBlocks
+    restoring <- start csBackend
+    pure (go (Network.Point Point.Origin) (InRestoration restoring))
   where
-    follower =
+    -- the last point applied, and the phase of the chain follower
+    go lastApplied phase =
         Follower
-            { rollForward = \_ _ -> pure follower
-            , rollBackward = \_ -> pure (Progress follower)
+            { rollForward = \Fetched{fetchedPoint, fetchedBlock} tip -> do
+                let slot = case Network.pointSlot fetchedPoint of
+                        At s -> Network.unSlotNo s
+                        Point.Origin -> 0
+                    closeToTip =
+                        slot + wSlots window >= Network.unSlotNo tip
+                next <-
+                    processBlock
+                        nullTracer
+                        closeToTip
+                        (storeWrite csStore)
+                        EmbeddedRollbacks
+                        (wRecords window)
+                        (Value (Network.castPoint (blockPoint fetchedBlock)))
+                        (treesBlock csPayload fetchedBlock)
+                        phase
+                pure (go fetchedPoint next)
+            , rollBackward = \point -> case phase of
+                InFollowing count following -> do
+                    (result, left) <-
+                        storeRollbackTo
+                            csStore
+                            following
+                            count
+                            (Value (Network.castPoint point))
+                    case result of
+                        RollbackSucceeded _ ->
+                            pure . Progress $
+                                go point (InFollowing left following)
+                        RollbackImpossible ->
+                            throwIO (RollbackRefused point)
+                -- restored blocks cannot be taken back: only the node's
+                -- opening rollback to where the store already is passes
+                InRestoration _
+                    | point == lastApplied ->
+                        pure (Progress (go lastApplied phase))
+                    | otherwise -> throwIO (RollbackRefused point)
             }
 
-{- | Follow the node into the store while the action runs.
+{- | Seed the store from the network's genesis and follow the node into it
+while the action runs.
 
 If the connection to the node fails or ends, the exception is raised
 in the thread running the action.
 -}
 withFollower
-    :: FollowerConfig
+    :: (GCompare ext)
+    => FollowerConfig
     -> ChainStore ext inv payload
     -> IO a
     -> IO a
-withFollower config store action = do
-    follower <- storeFollower store (Window 0 0)
+withFollower config chain action = do
+    parameters <- readChainParameters (fcGenesis config)
+    seedGenesis (csStore chain) (cpOutputs parameters)
+    follower <-
+        storeFollower
+            chain
+            Window
+                { wSlots = cpStabilityWindow parameters
+                , wRecords = fromIntegral (cpSecurityParam parameters)
+                }
     withAsync (follow config follower) $ \thread -> do
         link thread
         action

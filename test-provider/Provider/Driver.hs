@@ -125,7 +125,8 @@ newtype Driver
 window :: Window
 window = Window{wSlots = 10, wRecords = 1000}
 
-newDriver :: ChainStore ext inv payload -> IO Driver
+newDriver
+    :: (GCompare ext) => ChainStore ext inv payload -> IO Driver
 newDriver chain = storeFollower chain window >>= fmap Driver . newIORef
 
 pointOf :: Built -> HeaderPoint

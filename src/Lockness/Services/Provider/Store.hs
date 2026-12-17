@@ -49,6 +49,8 @@ import Lockness.Services.Provider.TransactionColumns
     )
 import Lockness.Services.Provider.Transactions
     ( TransactionEntry
+    , applyTransactions
+    , undoTransactions
     )
 import Lockness.Services.Provider.Trees
     ( AddressReads (..)
@@ -79,7 +81,10 @@ providerColumns =
 withProviderStore :: FilePath -> (ProviderStore -> IO a) -> IO a
 withProviderStore = withTreesStore providerColumns id
 
--- | The backend of the transaction columns: it receives a block's facts.
+{- | The backend of the transaction columns: it receives a block's facts.
+A block is indexed whether it is restored or followed; only a followed
+block keeps the inverse that takes it back.
+-}
 transactionsBackend
     :: Init
         IO
@@ -91,14 +96,16 @@ transactionsBackend = Init{start = pure restoring}
   where
     restoring =
         Restoring
-            { restore = \_ -> pure restoring
+            { restore = \facts -> restoring <$ applyTransactions facts
             , toFollowing = pure following
             }
     following =
         Following
-            { follow = \_ -> pure (TransactionInverse [], Nothing, following)
+            { follow = \facts -> do
+                inverse <- applyTransactions facts
+                pure (inverse, Nothing, following)
             , toRestoring = pure restoring
-            , applyInverse = \_ -> pure ()
+            , applyInverse = undoTransactions
             }
 
 -- | What the follower writes into a provider's store.

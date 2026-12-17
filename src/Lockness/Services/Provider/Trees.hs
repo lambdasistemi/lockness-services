@@ -32,6 +32,7 @@ module Lockness.Services.Provider.Trees
     , ChainParameters (..)
     , readChainParameters
     , seedGenesis
+    , holdsBlocks
 
       -- * Blocks
     , treesBlock
@@ -45,7 +46,8 @@ module Lockness.Services.Provider.Trees
     , verifyOutput
     ) where
 
-import CSMT.Hashes (Hash)
+import CSMT.Hashes (Hash (..))
+import CSMT.MTS (Ops (..))
 import Cardano.Node.Client.Types (Block)
 import Cardano.UTxOCSMT.Application.Database.Embed
     ( EmbeddedBlock (..)
@@ -58,40 +60,80 @@ import Cardano.UTxOCSMT.Application.Database.Embed
     , embeddedBackend
     , embeddedDatabase
     , embeddedFamilies
+    , embeddedTip
     , openEmbeddedStoreOn
     )
 import Cardano.UTxOCSMT.Application.Database.Implementation.Armageddon
     ( ArmageddonParams (..)
     )
 import Cardano.UTxOCSMT.Application.Database.Implementation.AssetTree
-    ( AssetTreeOps
+    ( AssetTreeOps (..)
     )
 import Cardano.UTxOCSMT.Application.Database.Implementation.Columns
     ( Columns
     )
+import Cardano.UTxOCSMT.Application.Database.Implementation.Query
+    ( getBaseCheckpoint
+    , putBaseCheckpoint
+    )
 import Cardano.UTxOCSMT.Application.Database.Implementation.RollbackPoint
     ( Meta
     )
+import Cardano.UTxOCSMT.Application.Database.Implementation.Transaction
+    ( CSMTOps (..)
+    , kvCommonToCSMTOps
+    )
+import Cardano.UTxOCSMT.Application.Database.Interface
+    ( Operation (..)
+    , WithSentinel (..)
+    )
 import Cardano.UTxOCSMT.Application.Run.Config
     ( armageddonParams
+    , assetTreeOps
     , context
+    , decodePoint
+    , encodePoint
     , prisms
     , slotHash
     , withRocksDBFamilies
     )
+import Cardano.UTxOCSMT.Application.UTxOs (Change (..), uTxOs)
+import Cardano.UTxOCSMT.Bootstrap.Genesis
+    ( genesisSecurityParam
+    , genesisStabilityWindow
+    , genesisUtxoPairs
+    , readByronGenesisUtxoPairs
+    , readShelleyGenesis
+    )
 import Cardano.UTxOCSMT.Ouroboros.Types (Point)
 import ChainFollower.Backend (Init)
 import Control.Lens (Prism', iso)
+import Control.Monad (forM_, unless)
 import Control.Tracer (nullTracer)
 import Data.ByteString (ByteString)
 import Data.ByteString.Lazy (LazyByteString)
 import Data.ByteString.Lazy qualified as BL
+import Data.ByteString.Short (fromShort)
 import Data.Dependent.Map (DMap)
+import Data.Functor ((<&>))
 import Data.GADT.Compare (GCompare)
+import Data.Maybe (isJust)
 import Data.Word (Word64)
-import Database.KV.Transaction (Codecs, Transaction)
+import Database.KV.Transaction
+    ( Codecs
+    , Transaction
+    , mapColumns
+    )
 import Database.RocksDB (BatchOp, ColumnFamily)
 import Lockness.Services.Archive.Types (BlockPoint)
+import Ouroboros.Consensus.Block
+    ( ChainHash (..)
+    , getHeader
+    , headerPrevHash
+    )
+import Ouroboros.Consensus.HardFork.Combinator.AcrossEras
+    ( OneEraHash (..)
+    )
 import Ouroboros.Network.Block qualified as Network
 import Ouroboros.Network.Point (WithOrigin (..))
 
@@ -224,21 +266,65 @@ data ChainParameters = ChainParameters
 
 -- | Read the parameters and the genesis outputs of a network.
 readChainParameters :: GenesisFiles -> IO ChainParameters
-readChainParameters _ = pure (ChainParameters 0 0 [])
+readChainParameters GenesisFiles{gfShelley, gfByron} = do
+    genesis <- readShelleyGenesis gfShelley
+    byron <- maybe (pure []) readByronGenesisUtxoPairs gfByron
+    pure
+        ChainParameters
+            { cpSecurityParam = genesisSecurityParam genesis
+            , cpStabilityWindow = genesisStabilityWindow genesis
+            , cpOutputs = genesisUtxoPairs genesis <> byron
+            }
 
--- | Put the genesis outputs into a new store.
-seedGenesis :: TreesStore ext inv -> [GenesisOutput] -> IO ()
-seedGenesis _ _ = pure ()
+-- | Has the store taken any block of the chain?
+holdsBlocks :: (GCompare ext) => TreesTx ext inv Bool
+holdsBlocks =
+    embeddedTip <&> \case
+        Just (Value _) -> True
+        _ -> False
 
--- | A block of the chain as the store takes it.
+{- | Put the genesis outputs into a new store, in one transaction: the
+UTxO set, the journal the address tree is built from, and the asset
+tree, as the indexer service seeds its own store. A store that holds a
+block, or was seeded before, is left as it is.
+-}
+seedGenesis
+    :: (GCompare ext)
+    => TreesStore ext inv
+    -> [GenesisOutput]
+    -> IO ()
+seedGenesis store outputs = storeWrite store $ do
+    followed <- holdsBlocks
+    seeded <- mapColumns InUtxo (getBaseCheckpoint decodePoint)
+    unless (followed || isJust seeded) $ mapColumns InUtxo $ do
+        let operations =
+                kvCommonToCSMTOps (kvCommon (storeKVOnlyOps store))
+        forM_ outputs $ \(reference, output) -> do
+            assetTreeInsert assetTreeOps reference output
+            csmtInsert operations reference output
+        putBaseCheckpoint
+            decodePoint
+            encodePoint
+            (Network.Point Origin)
+
+{- | A block of the chain as the store takes it: its point, the hash of
+its parent, what it spends and creates, and the caller's payload.
+-}
 treesBlock :: (Block -> payload) -> Block -> TreesBlock payload
 treesBlock payload block =
     EmbeddedBlock
-        { embeddedSlot = Network.Point Origin
-        , embeddedParent = noHash armageddonParams
-        , embeddedOperations = []
+        { embeddedSlot = Network.castPoint (Network.blockPoint block)
+        , embeddedParent =
+            case headerPrevHash (getHeader block) of
+                GenesisHash -> noHash armageddonParams
+                BlockHash (OneEraHash parent) -> Hash (fromShort parent)
+        , embeddedOperations = operation <$> uTxOs block
         , embeddedPayload = payload block
         }
+  where
+    operation = \case
+        Spend reference -> Delete reference
+        Create reference output -> Insert reference output
 
 -- | One output at an address, with the proof that it is in the tree.
 data ProvenOutput = ProvenOutput
