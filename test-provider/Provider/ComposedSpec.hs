@@ -694,15 +694,18 @@ writingDuring Hook{hookCount, hookAt} at write action = do
                     (fail "the write did not commit while the read was open")
                     pure
 
-{- | The answer is the model's: its point, the outputs of the address with
-proofs that verify, and every identifier as the model has it.
+{- | The answer is the model's: its point with the slot, the outputs of the
+address with the root of the model's tree and proofs that verify against
+it, and every identifier as the model has it.
 -}
-answersFrom :: Built -> Model -> [TxId] -> Snapshot -> Expectation
-answersFrom tip model identifiers snapshot = do
-    fmap bpHash (snPoint snapshot) `shouldBe` Just (btHash tip)
+answersFrom :: Model -> [TxId] -> Snapshot -> Expectation
+answersFrom model identifiers snapshot = do
+    snPoint snapshot `shouldBe` mPoint model
+    (modelRoot, _) <- referenceAnswer model 0
     case snAddress snapshot of
         Left refusal -> expectationFailure (show refusal)
         Right (AddressReads top outputs) -> do
+            top `shouldBe` modelRoot
             sort [(poReference o, poBytes o) | o <- outputs]
                 `shouldBe` sort (unspentAt 0 model)
             map (verifyOutput (addressBytes 0) top) outputs
@@ -711,6 +714,28 @@ answersFrom tip model identifiers snapshot = do
         `shouldBe` [ (i, Map.lookup (unTxId i) (mTxs model))
                    | i <- identifiers
                    ]
+
+{- | A read made while the chain moved answers, in every part, what the
+read at its start answered, and that is the model's.
+-}
+heldThrough :: Model -> [TxId] -> Snapshot -> Snapshot -> Expectation
+heldThrough model identifiers start during = do
+    during `shouldBe` start
+    answersFrom model identifiers during
+
+-- | The answer a store holding exactly the model would give.
+answerOf :: Model -> [TxId] -> IO Snapshot
+answerOf model identifiers = do
+    (top, outputs) <- referenceAnswer model 0
+    pure
+        Snapshot
+            { snPoint = mPoint model
+            , snAddress = Right (AddressReads top outputs)
+            , snTransactions =
+                [ (i, Map.lookup (unTxId i) (mTxs model))
+                | i <- identifiers
+                ]
+            }
 
 samePoint :: HeaderTemplate -> Spec
 samePoint template = describe "one read while the chain moves" $ do
@@ -729,8 +754,10 @@ samePoint template = describe "one read while the chain moves" $ do
                         mapM_ (runEvent driver . fst) (prBefore chain)
                         action hook store driver
         answer store = readSnapshot store (addressBytes 0) identifiers
-        atTip = answersFrom (prTip chain) (prTipModel chain) identifiers
-        atNext = answersFrom (prNext chain) (prNextModel chain) identifiers
+        atTip = answersFrom (prTipModel chain) identifiers
+        atNext = answersFrom (prNextModel chain) identifiers
+        duringAtTip = heldThrough (prTipModel chain) identifiers
+        duringAtNext = heldThrough (prNextModel chain) identifiers
     it
         "same-point-reads: a block committed at any moment of a read is not in its answer"
         $ withHooked
@@ -745,7 +772,7 @@ samePoint template = describe "one read while the chain moves" $ do
                         at
                         (followBlock driver (prNext chain))
                         (answer store)
-                atTip during
+                duringAtTip start during
                 answer store >>= atNext
                 rollBackTo driver (prTip chain)
     it
@@ -763,9 +790,42 @@ samePoint template = describe "one read while the chain moves" $ do
                         at
                         (rollBackTo driver (prTip chain))
                         (answer store)
-                atNext during
+                duringAtNext start during
                 answer store >>= atTip
                 followBlock driver (prNext chain)
+    it
+        "same-point-reads: the check refuses a read naming the new block's slot over the old block's data"
+        $ do
+            start <- answerOf (prTipModel chain) identifiers
+            duringAtTip start start
+            let newSlot point =
+                    point{bpSlot = btSlot (prNext chain)}
+                mixed = start{snPoint = newSlot <$> snPoint start}
+            mixed `shouldNotBe` start
+            duringAtTip start mixed `shouldThrow` anyException
+    it
+        "same-point-reads: the check refuses a root of another tree even with proofs that verify against it"
+        $ do
+            start <- answerOf (prTipModel chain) identifiers
+            -- the same outputs at the address, proven in a tree that
+            -- holds no other address
+            let alone =
+                    (prTipModel chain)
+                        { mUnspent =
+                            Map.filter
+                                ((== 0) . uAddress)
+                                (mUnspent (prTipModel chain))
+                        }
+            (otherTop, otherOutputs) <- referenceAnswer alone 0
+            map (verifyOutput (addressBytes 0) otherTop) otherOutputs
+                `shouldBe` map (const True) otherOutputs
+            let mixed =
+                    start
+                        { snAddress =
+                            Right (AddressReads otherTop otherOutputs)
+                        }
+            mixed `shouldNotBe` start
+            duringAtTip start mixed `shouldThrow` anyException
     it
         "same-point-reads: two separate reads do see the block committed between them"
         $ withHooked
