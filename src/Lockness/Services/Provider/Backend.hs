@@ -51,8 +51,10 @@ import Control.Exception
     , bracket_
     , displayException
     , fromException
+    , mask_
     , throwIO
     , try
+    , uninterruptibleMask_
     )
 import Control.Monad (forM, when)
 import Data.ByteString (ByteString)
@@ -62,7 +64,6 @@ import Data.IORef
     , atomicModifyIORef'
     , newIORef
     , readIORef
-    , writeIORef
     )
 import Data.List.NonEmpty qualified as NE
 import Data.Text (Text)
@@ -112,19 +113,24 @@ write through it.
 newBackend :: Network -> IO Word64 -> ProviderStore -> IO Backend
 newBackend network clock store = do
     start <- clock
-    movedAt <- newIORef start
+    cursor <- newIORef (Cursor 0 start)
     -- odd while a write runs
     window <- newWindow
     let tipNow = storeRead store tipPoint
-        -- a write, with its instant noted inside the window when, and only
-        -- when, it moved the tip: a read that sees the window shut sees the
-        -- block and its instant together
+        -- A write. Its commit, the look at the tip after it and the
+        -- publication of the move are not to be cut apart by a
+        -- cancellation: the write runs masked, which delivers a cancellation
+        -- only where the write waits, and what follows it not at all.
         writing :: IO a -> IO a
-        writing write = inWindow (pure ()) window $ do
+        writing write = inWindow (pure ()) window $ mask_ $ do
             before <- tipNow
             result <- write
-            after <- tipNow
-            when (before /= after) (clock >>= writeIORef movedAt)
+            uninterruptibleMask_ $ do
+                after <- tipNow
+                when (before /= after) $ do
+                    now <- clock
+                    atomicModifyIORef' cursor $ \(Cursor moves _) ->
+                        (Cursor (moves + 1) now, ())
             pure result
         noted =
             store
@@ -135,8 +141,18 @@ newBackend network clock store = do
     pure
         Backend
             { backendStore = noted
-            , backendProvider = provider network clock store movedAt window
+            , backendProvider = provider network clock store cursor window
             }
+
+{- | How many times a write moved the tip of the store, and when the last did,
+kept in one cell so that a read has both or neither of a move.
+-}
+data Cursor
+    = Cursor
+        !Word64
+        -- ^ the moves so far
+        !Word64
+        -- ^ the instant of the last
 
 {- | Whether a write is running, as a count that changes when one begins
 and when it ends: odd while a write runs. A read that sees the same even
@@ -158,8 +174,10 @@ windowOpen window = odd <$> windowCount window
 
 {- | Run an action with the window open. The action given first runs right
 after the window opens, before the write. Opening and closing are
-installed together, so an exception thrown to the thread at any moment
-leaves the window as it was found.
+installed together, so an exception thrown to the thread after the
+window opened, or while the opening action runs and does not wait, leaves
+the window shut. An opening action that waits can be cancelled before the
+window is open, and then the count is as it was found.
 -}
 inWindow :: IO () -> Window -> IO a -> IO a
 inWindow opened (Window count) =
@@ -171,10 +189,10 @@ provider
     :: Network
     -> IO Word64
     -> ProviderStore
-    -> IORef Word64
+    -> IORef Cursor
     -> Window
     -> Provider
-provider network clock store movedAt epoch =
+provider network clock store cursor epoch =
     Provider
         { providerOutputs = outputs
         , providerProtocolParameters =
@@ -260,7 +278,7 @@ provider network clock store movedAt epoch =
             before <- windowCount epoch
             tip <- readStore store tipPoint
             now <- clock
-            since <- readIORef movedAt
+            Cursor _ since <- readIORef cursor
             after <- windowCount epoch
             if not (even before && before == after)
                 then stable (tries - 1)
@@ -320,17 +338,18 @@ provider network clock store movedAt epoch =
                         NotCoveredRefusal OperationOutputs
 
     readAddress at address = do
+        -- the moves of the tip before the read and after it: the tip was
+        -- held all through the read only if none was made, and no write is
+        -- still running whose move is not yet counted
+        Cursor before _ <- readIORef cursor
         read' <- readStore store (outputsRead address)
-        -- the tip at the end of the read, for a read at a named point
-        end <- case namedPoint at of
-            Just _ -> readStore store tipPoint
-            Nothing -> pure (Right Nothing)
-        case (read', end) of
-            (Left refusal, _) -> pure (Left refusal)
-            (_, Left refusal) -> pure (Left refusal)
-            (Right (point, built, assetRoot, creators), Right ending)
+        Cursor after _ <- readIORef cursor
+        running <- windowOpen epoch
+        case read' of
+            Left refusal -> pure (Left refusal)
+            Right (point, built, assetRoot, creators)
                 | Just named <- namedPoint at
-                , not (stoodStill point ending named) ->
+                , not (stoodStill point (before == after && not running) named) ->
                     pure . Left . RefuseUnavailablePoint $
                         UnavailablePointRefusal network named
                 | otherwise -> case built of
@@ -351,10 +370,9 @@ provider network clock store movedAt epoch =
         AtPoint named -> Just named
         AtTip -> Nothing
 
-    -- the tip was the named point when the read began, and still is
-    stoodStill point ending named =
-        fmap chainPoint point == Just named
-            && fmap chainPoint ending == Just named
+    -- the tip was the named point when the read began, and was not moved
+    stoodStill point held named =
+        held && fmap chainPoint point == Just named
 
     served' held assetRoot proven =
         case (proven, assetRoot) of
