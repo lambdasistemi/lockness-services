@@ -44,8 +44,10 @@ library
     Lockness.Services.Archive.Stream
     Lockness.Services.Archive.Types
     Lockness.Services.Provider.Follower
+    Lockness.Services.Provider.Store
     Lockness.Services.Provider.TransactionColumns
     Lockness.Services.Provider.Transactions
+    Lockness.Services.Provider.Trees
 
   build-depends:
     , async
@@ -66,6 +68,8 @@ library
     , cardano-ledger-read
     , cardano-node-clients
     , cardano-node-clients:block-indexer
+    , cardano-utxo-csmt:application
+    , cardano-utxo-csmt:library
     , chain-follower
     , containers
     , directory
@@ -76,6 +80,7 @@ library
     , filepath
     , lens
     , microlens
+    , mts:csmt
     , ouroboros-consensus
     , ouroboros-consensus:cardano
     , ouroboros-consensus:protocol
@@ -153,13 +158,22 @@ test-suite devnet-tests
     , async
     , base >=4 && <5
     , bytestring
+    , cardano-crypto-class
+    , cardano-ledger-api
+    , cardano-ledger-binary
     , cardano-ledger-byron
+    , cardano-ledger-core
     , cardano-node-clients
     , cardano-node-clients:devnet
+    , cardano-strict-containers
+    , containers
+    , filepath
     , hspec
     , lockness-services
+    , microlens
     , ouroboros-consensus
     , ouroboros-network:api
+    , temporary
 
 test-suite provider-tests
   import:           warnings
@@ -169,18 +183,32 @@ test-suite provider-tests
   default-language: GHC2021
   ghc-options:      -threaded
   other-modules:
+    Provider.Blocks
     Provider.Cbor
+    Provider.Chain
+    Provider.ComposedSpec
+    Provider.Driver
     Provider.Harness
     Provider.Model
     Provider.TransactionsSpec
     Provider.Wire
 
   build-depends:
+    , async
     , base >=4 && <5
     , base16-bytestring
     , bytestring
     , cardano-crypto-class
+    , cardano-ledger-api
+    , cardano-ledger-babbage
+    , cardano-ledger-binary
+    , cardano-ledger-conway
+    , cardano-ledger-core
+    , cardano-ledger-mary
     , cardano-node-clients
+    , cardano-utxo-csmt:application
+    , cardano-utxo-csmt:library
+    , chain-follower
     , containers
     , data-default-class
     , dependent-map
@@ -190,6 +218,8 @@ test-suite provider-tests
     , hspec
     , lens
     , lockness-services
+    , mts:csmt
+    , ouroboros-network:api
     , QuickCheck
     , rocksdb-haskell-jprupp
     , rocksdb-kv-transactions

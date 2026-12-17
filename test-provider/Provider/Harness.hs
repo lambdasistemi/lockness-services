@@ -22,6 +22,7 @@ module Provider.Harness
     , rawKeys
     , plant
     , remove
+    , rawCodecs
     ) where
 
 import Control.Lens (Prism', prism')
