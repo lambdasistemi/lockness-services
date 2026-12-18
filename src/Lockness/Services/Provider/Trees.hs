@@ -42,8 +42,10 @@ module Lockness.Services.Provider.Trees
     , AddressReads (..)
     , AddressTreeNotBuilt (..)
     , tipPoint
+    , storeHead
     , addressReads
     , verifyOutput
+    , coversKey
     ) where
 
 import CSMT.Hashes
@@ -55,6 +57,7 @@ import CSMT.Interface (FromKV (..))
 import CSMT.MTS (Ops (..))
 import CSMT.Proof.Insertion
     ( InclusionProof (..)
+    , ProofStep (..)
     , verifyInclusionProof
     )
 import Cardano.Node.Client.Types (Block)
@@ -132,6 +135,7 @@ import Data.ByteString.Short (fromShort)
 import Data.Dependent.Map (DMap)
 import Data.Functor ((<&>))
 import Data.GADT.Compare (GCompare)
+import Data.List (isPrefixOf)
 import Data.Maybe (isJust)
 import Data.Word (Word64)
 import Database.KV.Cursor (Entry (..), lastEntry)
@@ -140,6 +144,7 @@ import Database.KV.Transaction
     , Transaction
     , iterating
     , mapColumns
+    , query
     )
 import Database.RocksDB (BatchOp, ColumnFamily)
 import Lockness.Services.Archive.Types (BlockPoint (..))
@@ -380,6 +385,14 @@ tipPoint =
                     (BlockPoint (Network.unSlotNo slot) (fromShort hash))
         _ -> Nothing
 
+{- | The head of the store, which names the block it was last moved to: a
+block followed or restored, or a rollback, moves it, and a seed does not.
+A transaction sees the head as it has set it.
+-}
+storeHead
+    :: (GCompare ext) => TreesTx ext inv (Maybe (WithSentinel Point))
+storeHead = query EmbeddedHead ()
+
 {- | Has the address tree been built? Restoring leaves the tree behind
 and records no inverse; a followed block, the first of which builds the
 tree, records one.
@@ -421,6 +434,24 @@ addressReads address = do
             pure output
         pure (AddressReads top outputs)
 
+{- | Do the steps of the proof take every bit of the key after the jump of
+the root, each at least one, and no bit more? The tree library folds
+the proof over the key it carries, drops the jump of the root without
+comparing it, ignores bits no step takes and stops with an error on a
+step that consumes no bit or finds no bit left. A proof that fails this is refused before it
+is folded, so the path the root is computed from is the whole key.
+-}
+coversKey :: InclusionProof Hash -> Bool
+coversKey InclusionProof{proofKey, proofSteps, proofRootJump} =
+    go (length proofKey - length proofRootJump) proofSteps
+  where
+    -- each step against the bits still left, never a total that could wrap
+    go left [] = left == 0
+    go left (ProofStep{stepConsumed} : rest) =
+        stepConsumed >= 1
+            && stepConsumed <= left
+            && go (left - stepConsumed) rest
+
 {- | Does the proof show that this output, with these bytes, is in the
 tree of the given root, under this address? A missing root or proof
 shows nothing.
@@ -431,9 +462,11 @@ verifyOutput address root ProvenOutput{poReference, poBytes, poProof} =
         ( Just trusted
             , Just proof@InclusionProof{proofKey, proofValue}
             ) ->
-                proofKey
-                    == hashAddressKey address
-                        <> view isoK (BL.fromStrict poReference)
+                coversKey proof
+                    && proofRootJump proof `isPrefixOf` proofKey
+                    && proofKey
+                        == hashAddressKey address
+                            <> view isoK (BL.fromStrict poReference)
                     && proofValue == fromV (BL.fromStrict poBytes)
                     && verifyInclusionProof hashing trusted proof
         _ -> False
