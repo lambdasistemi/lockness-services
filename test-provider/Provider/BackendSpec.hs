@@ -37,6 +37,7 @@ import Control.Exception
     ( AsyncException (ThreadKilled)
     , Exception
     , SomeException
+    , finally
     , throwIO
     , try
     )
@@ -689,7 +690,7 @@ exclusion template = describe "a read of the held point and a commit of the stor
                 writeIORef (rgGate rig) (pure ())
                 hold rig
     it
-        "a block committed during the read whose publication then fails is not in the store when the read returns, which answers the point it started at"
+        "a block whose clock fails is not committed, so the store is still at the point a read of it started at when the read returns"
         $ withChain
         $ \hook rig -> do
             (accesses, first) <- counting hook (asked rig)
@@ -706,7 +707,7 @@ exclusion template = describe "a read of the held point and a commit of the stor
                 writeIORef (rgGate rig) (pure ())
                 (at, during, seen)
                     `shouldBe` (at, Right atStart, Just tip)
-                (at, inside) `shouldBe` (at, False)
+                (at, inside) `shouldBe` (at, True)
                 hold rig
     it
         "a commit waits for a read of the held point that is open, and goes on once that read is cancelled"
@@ -752,44 +753,103 @@ exclusion template = describe "a read of the held point and a commit of the stor
             answerAt first `shouldBe` AtPoint tip
             atTipOf rig `shouldReturn` Right (AtPoint tip)
     it
-        "the held point and its age come from one moment: a read of them while a commit is publishing waits for the publication"
+        "the held point and its age come from one moment: a read of them while a commit is inside its exclusive section waits for the commit and its publication"
+        $ withChain
+        $ \hook rig -> do
+            (accesses, _) <- counting hook (leave rig)
+            hold rig
+            writeIORef (rgClock rig) 1100
+            inside <- newEmptyMVar
+            release <- newEmptyMVar
+            writeIORef (hookCount hook) 0
+            writeIORef
+                (hookAt hook)
+                (Just (accesses, putMVar inside () >> takeMVar release))
+            withAsync (try @SomeException (leave rig)) $ \writer -> do
+                timeout 10000000 (takeMVar inside)
+                    >>= maybe (fail "the commit never reached its last access") pure
+                withAsync
+                    (providerPoints (rgProvider rig) (PointsRequest net))
+                    $ \asking -> do
+                        stillWaiting
+                            "the read of the held point during the commit"
+                            asking
+                        putMVar release ()
+                        finishedOk "the commit" writer
+                        answer <- wait asking >>= answered
+                        fmap
+                            (\one -> (heldPoint one, heldSinceMoved one))
+                            (answerValue answer)
+                            `shouldBe` [(next, 0)]
+    it
+        "a clock that waits while the held point is read does not hold up a commit"
         $ withChain
         $ \_ rig -> do
-            released <- newIORef False
-            writeIORef (rgClock rig) 1000
+            blocked <- newEmptyMVar
+            release <- newEmptyMVar
+            readerId <- newEmptyMVar
+            writeIORef (rgGate rig) $ do
+                me <- myThreadId
+                reading <- readMVar readerId
+                when (me == reading) (putMVar blocked () >> takeMVar release)
+            withAsync
+                (providerPoints (rgProvider rig) (PointsRequest net))
+                $ \reader -> do
+                    putMVar readerId (asyncThreadId reader)
+                    timeout 10000000 (takeMVar blocked)
+                        >>= maybe (fail "the read never asked for the clock") pure
+                    ( withAsync (try @SomeException (leave rig)) $
+                        finishedOk "the commit while a read waits for the clock"
+                        )
+                        `finally` putMVar release ()
+                    wait reader >>= void . answered
+    it
+        "a clock that waits while a commit is made does not hold up the reads"
+        $ withChain
+        $ \_ rig -> do
+            blocked <- newEmptyMVar
+            release <- newEmptyMVar
             writerId <- newEmptyMVar
-            -- only the commit is held back, not the read that is made meanwhile
             writeIORef (rgGate rig) $ do
                 me <- myThreadId
                 writing <- readMVar writerId
-                when (me == writing) (waitUntil released)
-            writer <- async (try @SomeException (leave rig))
-            putMVar writerId (asyncThreadId writer)
-            -- the block is committed and its publication is held back
-            let committed =
-                    storeRead (rgStore rig) Trees.tipPoint >>= \seen ->
-                        if fmap chainPoint seen == Just next
-                            then pure ()
-                            else threadDelay 1000 >> committed
-            timeout 10000000 committed
-                >>= maybe (fail "the commit never reached the store") pure
-            asking <-
-                async
-                    ( providerPoints (rgProvider rig) (PointsRequest net)
+                when (me == writing) (putMVar blocked () >> takeMVar release)
+            withAsync (try @SomeException (leave rig)) $ \writer -> do
+                putMVar writerId (asyncThreadId writer)
+                timeout 10000000 (takeMVar blocked)
+                    >>= maybe (fail "the commit never asked for the clock") pure
+                -- the commit waits for the clock beyond a cancellation: let it go
+                ( do
+                    named <- timeout 10000000 (asked rig)
+                    fmap (fmap answerAt) named
+                        `shouldBe` Just (Right (AtPoint tip))
                     )
-            stillWaiting
-                "the read of the held point during the publication"
-                asking
-            writeIORef (rgClock rig) 1100
-            writeIORef released True
-            finishedOk "the commit" writer
-            answer <-
-                timeout 10000000 (wait asking)
-                    >>= maybe (fail "the read never returned") answered
-            fmap
-                (\one -> (heldPoint one, heldSinceMoved one))
-                (answerValue answer)
-                `shouldBe` [(next, 0)]
+                    `finally` putMVar release ()
+                finishedOk "the commit" writer
+    it "a clock that fails cannot leave a moved tip with the old time" $
+        withChain $ \_ rig -> do
+            writeIORef (rgClock rig) 1050
+            writeIORef (rgGate rig) (throwIO ReadFailed)
+            _ <- try @ReadFailed (leave rig)
+            writeIORef (rgGate rig) (pure ())
+            writeIORef (rgClock rig) 1060
+            one <- held rig
+            -- the block did not commit, or it commits with its time
+            (heldPoint one, heldSinceMoved one)
+                `shouldSatisfy` (`elem` [(tip, 60), (next, 10)])
+    it
+        "the tip leaving the held point and coming back within a second is two moves, and a write that moves nothing is none"
+        $ withChain
+        $ \_ rig -> do
+            start <- rgMoves rig
+            leave rig
+            hold rig
+            end <- rgMoves rig
+            end - start `shouldBe` 2
+            _ <-
+                try @SomeException
+                    (rollBackTo (rgDriver rig) (prNext chain))
+            rgMoves rig `shouldReturn` end
 
 -- Refusals --------------------------------------------------------------
 

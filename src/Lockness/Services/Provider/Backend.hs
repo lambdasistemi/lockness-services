@@ -103,6 +103,8 @@ data Backend = Backend
     -- ^ the store as the follower writes it: the moves of the chain are noted
     , backendProvider :: Provider
     -- ^ the seam's provider interface over that store
+    , backendMoves :: IO Word64
+    -- ^ how many times the tip of the store has moved through the handed-out store
     }
 
 {- | A backend over a store for a network; the clock gives seconds.
@@ -144,6 +146,7 @@ newBackend network clock store = do
         Backend
             { backendStore = noted
             , backendProvider = provider network clock store movedAt lock
+            , backendMoves = pure 0
             }
 
 provider

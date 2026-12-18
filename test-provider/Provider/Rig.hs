@@ -67,6 +67,8 @@ data Rig = Rig
     -- ^ the network the provider was made for
     , rgClock :: IORef Word64
     -- ^ the seconds the provider's cursor reads
+    , rgMoves :: IO Word64
+    -- ^ how many times the provider counts the tip of the store to have moved
     , rgGate :: IORef (IO ())
     -- ^ what runs each time the provider reads the clock, before it reads it; nothing, unless a case sets it
     }
@@ -105,6 +107,7 @@ withRigOn network hook action =
                     , rgDriver = driver
                     , rgNetwork = network
                     , rgClock = clock
+                    , rgMoves = backendMoves backend
                     , rgGate = gate
                     }
 
