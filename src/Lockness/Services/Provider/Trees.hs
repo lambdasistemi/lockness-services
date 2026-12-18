@@ -42,6 +42,7 @@ module Lockness.Services.Provider.Trees
     , AddressReads (..)
     , AddressTreeNotBuilt (..)
     , tipPoint
+    , storeHead
     , addressReads
     , verifyOutput
     , coversKey
@@ -143,6 +144,7 @@ import Database.KV.Transaction
     , Transaction
     , iterating
     , mapColumns
+    , query
     )
 import Database.RocksDB (BatchOp, ColumnFamily)
 import Lockness.Services.Archive.Types (BlockPoint (..))
@@ -382,6 +384,14 @@ tipPoint =
                 Just
                     (BlockPoint (Network.unSlotNo slot) (fromShort hash))
         _ -> Nothing
+
+{- | The head of the store, which names the block it was last moved to: a
+block followed or restored, or a rollback, moves it, and a seed does not.
+A transaction sees the head as it has set it.
+-}
+storeHead
+    :: (GCompare ext) => TreesTx ext inv (Maybe (WithSentinel Point))
+storeHead = query EmbeddedHead ()
 
 {- | Has the address tree been built? Restoring leaves the tree behind
 and records no inverse; a followed block, the first of which builds the

@@ -43,6 +43,7 @@ import Cardano.UTxOCSMT.Application.Database.Implementation.AssetTree
     ( AssetTreeOps (..)
     )
 import Cardano.UTxOCSMT.Application.Run.Config (assetTreeOps)
+import ChainFollower.Rollbacks.Store (RollbackResult (..))
 import Control.Exception
     ( SomeAsyncException
     , SomeException
@@ -60,7 +61,7 @@ import Data.IORef
     ( IORef
     , newIORef
     , readIORef
-    , writeIORef
+    , atomicModifyIORef'
     )
 import Data.List.NonEmpty qualified as NE
 import Data.Text (Text)
@@ -94,6 +95,7 @@ import Lockness.Services.Provider.Trees
     , AddressTreeNotBuilt (..)
     , ProvenOutput (..)
     , addressReads
+    , storeHead
     , tipPoint
     )
 
@@ -111,7 +113,8 @@ data Backend = Backend
 
 The store it hands out writes as the given one does, holds each write
 alone against the reads of a named point, and notes each write that
-moved the tip of the store: the instant, for the age of the held point.
+moved the tip of the store: the clock as the write began, for the age of
+the held point, and the count of the moves.
 A write that left the tip where it was, a rollback that failed or a
 seed that was not taken, notes nothing. The follower must write
 through it.
@@ -119,44 +122,69 @@ through it.
 newBackend :: Network -> IO Word64 -> ProviderStore -> IO Backend
 newBackend network clock store = do
     start <- clock
-    movedAt <- newIORef start
+    cursor <- newIORef (Cursor 0 start)
     lock <- newExclusion
-    let tipNow = storeRead store tipPoint
-        -- A write, alone against the reads of a named point: its commit,
-        -- the look at the tip after it and the publication of the move
-        -- are held together. Cancellation is not to cut them apart: the
-        -- write runs masked, which delivers a cancellation only where the
-        -- write waits, and what follows it not at all.
-        writing :: IO a -> IO a
-        writing write = exclusively lock $ mask_ $ do
-            before <- tipNow
-            result <- write
-            uninterruptibleMask_ $ do
-                after <- tipNow
-                when (before /= after) $
-                    clock >>= writeIORef movedAt
-            pure result
+    let -- a move of the tip, counted and dated in one step
+        publish now =
+            atomicModifyIORef' cursor $ \(Cursor moves _) ->
+                (Cursor (moves + 1) now, ())
+        -- A commit, alone against the reads of the held point. The clock is
+        -- read before the lock is asked for, so that nothing the caller
+        -- supplies runs under it. The head of the store is looked at inside
+        -- the write itself, before and after, and the move is published,
+        -- once the write has returned, with nothing that can fail in
+        -- between. The write runs masked, which delivers a cancellation
+        -- only where the write waits, and the publication not at all.
         noted =
             store
-                { storeWrite = writing . storeWrite store
-                , storeRollbackTo = \following count target ->
-                    writing (storeRollbackTo store following count target)
+                { storeWrite = \transaction -> do
+                    now <- clock
+                    exclusively lock $ mask_ $ do
+                        (result, moved) <- storeWrite store $ do
+                            before <- storeHead
+                            value <- transaction
+                            after <- storeHead
+                            pure (value, before /= after)
+                        uninterruptibleMask_ (when moved (publish now))
+                        pure result
+                , storeRollbackTo = \following count target -> do
+                    now <- clock
+                    exclusively lock $ mask_ $ do
+                        before <- storeRead store storeHead
+                        result <-
+                            storeRollbackTo store following count target
+                        uninterruptibleMask_ $ case result of
+                            (RollbackSucceeded _, _)
+                                | before /= Just target -> publish now
+                            _ -> pure ()
+                        pure result
                 }
     pure
         Backend
             { backendStore = noted
-            , backendProvider = provider network clock store movedAt lock
-            , backendMoves = pure 0
+            , backendProvider = provider network clock store cursor lock
+            , backendMoves = (\(Cursor moves _) -> moves) <$> readIORef cursor
             }
+
+{- | How many times a write moved the tip of the store, and when the last did,
+kept in one cell so that a read has both or neither of a move.
+-}
+data Cursor
+    = Cursor
+        !Word64
+        -- ^ the moves so far
+        !Word64
+        -- ^ the instant of the last
+
 
 provider
     :: Network
     -> IO Word64
     -> ProviderStore
-    -> IORef Word64
+    -> IORef Cursor
     -> Exclusion
     -> Provider
-provider network clock store movedAt lock =
+provider network clock store cursor lock =
     Provider
         { providerOutputs = outputs
         , providerProtocolParameters =
@@ -231,13 +259,14 @@ provider network clock store movedAt lock =
             request
 
     -- the point and the seconds since it moved are of one moment: no
-    -- commit runs while they are read
+    -- commit runs while they are read. The clock is read before the
+    -- lock is asked for; an instant a move has passed since is no age.
     points request =
-        guarded (pointsRequestNetwork request) $
+        guarded (pointsRequestNetwork request) $ do
+            now <- clock
             sharing lock $ do
                 tip <- readStore store tipPoint
-                now <- clock
-                since <- readIORef movedAt
+                Cursor _ since <- readIORef cursor
                 pure $ case tip of
                     Left refusal -> Left refusal
                     Right Nothing -> Right (answer AtTip [])

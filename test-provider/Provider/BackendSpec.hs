@@ -1168,7 +1168,7 @@ profileAndCursor template = describe "profile, served network and the held point
                 writeIORef (rgClock rig) 1010
                 heldSinceMoved <$> held rig `shouldReturn` 10
     it
-        "a move whose publication is met by a cancellation is still dated"
+        "a move whose write is met by a cancellation is dated by the clock as its write began, not by the move before it"
         $ do
             hook <- newHook
             withRigHooked hook $ \rig -> do
@@ -1184,8 +1184,9 @@ profileAndCursor template = describe "profile, served network and the held point
                 forM_ [1 .. accesses] $ \at -> do
                     inside <- newEmptyMVar
                     done <- newEmptyMVar
-                    writeIORef (rgClock rig) 1000
+                    writeIORef (rgClock rig) 900
                     _ <- try @SomeException hold
+                    writeIORef (rgClock rig) 1000
                     writeIORef (hookCount hook) 0
                     writeIORef (hookAt hook) (Just (at, putMVar inside () >> spin))
                     writer <-
@@ -1198,10 +1199,10 @@ profileAndCursor template = describe "profile, served network and the held point
                     writeIORef (hookAt hook) Nothing
                     writeIORef (rgClock rig) 1110
                     one <- held rig
-                    -- a block that was applied is dated by its own write, not
-                    -- by the move before it
+                    -- a block that was applied is dated by the clock as its write
+                    -- began, not by the move before it
                     when (heldPoint one == next) $
-                        (at, heldSinceMoved one) `shouldBe` (at, 10)
+                        (at, heldSinceMoved one) `shouldBe` (at, 110)
     it
         "the profile binds points, lists address membership alone and walks no lineage"
         $ withRig
