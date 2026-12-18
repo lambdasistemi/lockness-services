@@ -84,7 +84,7 @@ import Cardano.Node.Client.Submitter
 import Cardano.Node.Client.Types (Block)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (withAsync)
-import Control.Monad (forM_, when, (>=>))
+import Control.Monad (forM, forM_, when, (>=>))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
@@ -810,6 +810,52 @@ walksTokenToMint (socket, store, provider) = do
                         seamToken
                         (FromOutput (Seam.TxInput (last' ids) 0))
                         []
+                -- a commit of the store waits for the reads of a point that are open
+                -- when it asks, and for no others: so for no longer than the
+                -- longest of them. Their times are measured here, while the node
+                -- goes on adding a block every tenth of a second, and reported.
+                times <- forM [1 .. 100 :: Int] $ \_ -> do
+                    held <- Reader.points reader
+                    point <- case held of
+                        Right answer
+                            | one : _ <- Seam.answerValue answer ->
+                                pure (Seam.heldPoint one)
+                        other ->
+                            fail
+                                ( "no held point: "
+                                    <> either show (const "none") other
+                                )
+                    started <- getMonotonicTime
+                    answer <-
+                        Reader.outputs
+                            reader
+                            (Reader.atPoint point)
+                            ( Seam.QueryAddress
+                                (Seam.Address lastHolderAddress)
+                            )
+                    finished <- getMonotonicTime
+                    pure (finished - started, either (const False) (const True) answer)
+                let answeredTimes = [t | (t, True) <- times]
+                    milliseconds t =
+                        show (fromIntegral (round (t * 10000) :: Integer) / 10 :: Double)
+                putStrLn $
+                    "named reads of the held point: "
+                        <> show (length answeredTimes)
+                        <> " answered, "
+                        <> show (length times - length answeredTimes)
+                        <> " refused as the point was left, longest answered "
+                        <> ( if null answeredTimes
+                                then "none"
+                                else milliseconds (maximum answeredTimes) <> " ms"
+                           )
+                        <> ", median "
+                        <> ( if null answeredTimes
+                                then "none"
+                                else
+                                    milliseconds (sort answeredTimes !! (length answeredTimes `div` 2))
+                                        <> " ms"
+                           )
+                answeredTimes `shouldSatisfy` (not . null)
                 pure (ids, read', walked)
     (ids, (point, at, entries, witness), walked) <-
         either (fail . show) pure outcome
