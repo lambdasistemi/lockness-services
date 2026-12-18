@@ -48,6 +48,7 @@ import Control.Exception
     ( SomeAsyncException
     , SomeException
     , displayException
+    , evaluate
     , fromException
     , mask_
     , throwIO
@@ -120,7 +121,10 @@ seed that was not taken, notes nothing. The follower must write
 through it.
 -}
 newBackend :: Network -> IO Word64 -> ProviderStore -> IO Backend
-newBackend network clock store = do
+newBackend network seconds store = do
+    -- a reading is a plain number before anything is done with it: one that
+    -- fails when evaluated stops what asked for it, before the store changes
+    let clock = seconds >>= evaluate
     start <- clock
     cursor <- newIORef (Cursor 0 start)
     lock <- newExclusion
