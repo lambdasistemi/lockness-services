@@ -84,7 +84,7 @@ import Cardano.Node.Client.Submitter
 import Cardano.Node.Client.Types (Block)
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (withAsync)
-import Control.Monad (forM, forM_, when, (>=>))
+import Control.Monad (forM_, replicateM, when, (>=>))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
@@ -395,6 +395,14 @@ reach socket store seen minimumBlock =
                 "within a minute no read of the store named the node's tip \
                 \with a proven answer; last seen (store point, node tip): "
                     <> show observed
+
+-- | What one read of the held point came to in the timing of the walk.
+data Outcome
+    = -- | the read was answered
+      Answered
+    | -- | the read was refused: the point was no longer the tip
+      PointLeft
+    deriving stock (Eq)
 
 -- | A payment from the genesis funds to an address nobody has used.
 data Payment = Payment
@@ -810,11 +818,12 @@ walksTokenToMint (socket, store, provider) = do
                         seamToken
                         (FromOutput (Seam.TxInput (last' ids) 0))
                         []
-                -- a commit of the store waits for the reads of a point that are open
-                -- when it asks, and for no others: so for no longer than the
-                -- longest of them. Their times are measured here, while the node
-                -- goes on adding a block every tenth of a second, and reported.
-                times <- forM [1 .. 100 :: Int] $ \_ -> do
+                -- A commit of the store waits for the reads of a point that
+                -- are open when it asks, and for no others. The time of such
+                -- reads is measured here while the node goes on adding a
+                -- block every tenth of a second. Each outcome is recorded by
+                -- its kind, and a kind that is not expected fails the test.
+                outcomes <- replicateM 100 $ do
                     held <- Reader.points reader
                     point <- case held of
                         Right answer
@@ -834,27 +843,37 @@ walksTokenToMint (socket, store, provider) = do
                                 (Seam.Address lastHolderAddress)
                             )
                     finished <- getMonotonicTime
-                    pure (finished - started, either (const False) (const True) answer)
-                let answeredTimes = [t | (t, True) <- times]
+                    kind <- case answer of
+                        Right _ -> pure Answered
+                        Left (Reader.Refused (Seam.RefuseUnavailablePoint _)) ->
+                            pure PointLeft
+                        Left other -> fail ("an unexpected refusal: " <> show other)
+                    pure (kind, finished - started)
+                let answeredTimes = [t | (Answered, t) <- outcomes]
+                    leftTimes = [t | (PointLeft, t) <- outcomes]
                     milliseconds t =
                         show (fromIntegral (round (t * 10000) :: Integer) / 10 :: Double)
+                            <> " ms"
+                    median xs = sort xs !! (length xs `div` 2)
+                    figure xs
+                        | null xs = "none"
+                        | otherwise =
+                            "median "
+                                <> milliseconds (median xs)
+                                <> ", longest "
+                                <> milliseconds (maximum xs)
                 putStrLn $
                     "named reads of the held point: "
+                        <> show (length outcomes)
+                        <> " in all; "
                         <> show (length answeredTimes)
-                        <> " answered, "
-                        <> show (length times - length answeredTimes)
-                        <> " refused as the point was left, longest answered "
-                        <> ( if null answeredTimes
-                                then "none"
-                                else milliseconds (maximum answeredTimes) <> " ms"
-                           )
-                        <> ", median "
-                        <> ( if null answeredTimes
-                                then "none"
-                                else
-                                    milliseconds (sort answeredTimes !! (length answeredTimes `div` 2))
-                                        <> " ms"
-                           )
+                        <> " answered ("
+                        <> figure answeredTimes
+                        <> "); "
+                        <> show (length leftTimes)
+                        <> " refused because the point was no longer the tip ("
+                        <> figure leftTimes
+                        <> "); no other outcome"
                 answeredTimes `shouldSatisfy` (not . null)
                 pure (ids, read', walked)
     (ids, (point, at, entries, witness), walked) <-
