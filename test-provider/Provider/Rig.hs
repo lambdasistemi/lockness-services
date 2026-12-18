@@ -69,6 +69,8 @@ data Rig = Rig
     -- ^ the seconds the provider's cursor reads
     , rgMoves :: IO Word64
     -- ^ how many times the provider counts the tip of the store to have moved
+    , rgBroken :: IORef Bool
+    -- ^ whether the clock answers a reading that fails only when it is evaluated
     , rgGate :: IORef (IO ())
     -- ^ what runs each time the provider reads the clock, before it reads it; nothing, unless a case sets it
     }
@@ -93,11 +95,13 @@ withRigOn network hook action =
         withTreesStore providerColumns (hooked hook) directory $ \store -> do
             clock <- newIORef 1000
             gate <- newIORef (pure ())
-            backend <-
-                newBackend
-                    network
-                    (join (readIORef gate) >> readIORef clock)
-                    store
+            broken <- newIORef False
+            let reading = do
+                    join (readIORef gate)
+                    readIORef broken >>= \case
+                        True -> pure (error "the reading of the clock fails")
+                        False -> readIORef clock
+            backend <- newBackend network reading store
             driver <- newDriver (providerChain (backendStore backend))
             action
                 Rig
@@ -108,6 +112,7 @@ withRigOn network hook action =
                     , rgNetwork = network
                     , rgClock = clock
                     , rgMoves = backendMoves backend
+                    , rgBroken = broken
                     , rgGate = gate
                     }
 

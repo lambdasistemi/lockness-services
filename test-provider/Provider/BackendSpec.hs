@@ -45,7 +45,7 @@ import Control.Monad (forM_, unless, void, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
-import Data.Either (isRight)
+import Data.Either (isLeft, isRight)
 import Data.IORef
     ( modifyIORef'
     , newIORef
@@ -837,6 +837,30 @@ exclusion template = describe "a read of the held point and a commit of the stor
             -- the block did not commit, or it commits with its time
             (heldPoint one, heldSinceMoved one)
                 `shouldSatisfy` (`elem` [(tip, 60), (next, 10)])
+    it
+        "a clock whose reading fails only when it is evaluated stops a commit and a rollback before the store changes"
+        $ withChain
+        $ \_ rig -> do
+            let broken = writeIORef (rgBroken rig)
+                stays point = do
+                    atTipOf rig `shouldReturn` Right (AtPoint point)
+                    one <- held rig
+                    (heldPoint one, heldSinceMoved one) `shouldBe` (point, 0)
+            moves <- rgMoves rig
+            broken True
+            failed <- try @SomeException (leave rig)
+            broken False
+            (isLeft failed, ()) `shouldBe` (True, ())
+            stays tip
+            rgMoves rig `shouldReturn` moves
+            leave rig
+            moved <- rgMoves rig
+            broken True
+            failedBack <- try @SomeException (hold rig)
+            broken False
+            (isLeft failedBack, ()) `shouldBe` (True, ())
+            stays next
+            rgMoves rig `shouldReturn` moved
     it
         "the tip leaving the held point and coming back within a second is two moves, and a write that moves nothing is none"
         $ withChain
