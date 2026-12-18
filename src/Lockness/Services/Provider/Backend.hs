@@ -59,9 +59,9 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.IORef
     ( IORef
+    , atomicModifyIORef'
     , newIORef
     , readIORef
-    , atomicModifyIORef'
     )
 import Data.List.NonEmpty qualified as NE
 import Data.Text (Text)
@@ -124,7 +124,8 @@ newBackend network clock store = do
     start <- clock
     cursor <- newIORef (Cursor 0 start)
     lock <- newExclusion
-    let -- a move of the tip, counted and dated in one step
+    let
+        -- a move of the tip, counted and dated in one step
         publish now =
             atomicModifyIORef' cursor $ \(Cursor moves _) ->
                 (Cursor (moves + 1) now, ())
@@ -175,7 +176,6 @@ data Cursor
         -- ^ the moves so far
         !Word64
         -- ^ the instant of the last
-
 
 provider
     :: Network

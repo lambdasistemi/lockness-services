@@ -171,7 +171,8 @@ and what the given observation of the store shows then. The write is
 waited for after the read has returned, and what it throws is thrown
 here. Nothing is observed after the read returns.
 -}
-writingAround :: Hook -> Int -> IO () -> IO s -> IO a -> IO (Around a s)
+writingAround
+    :: Hook -> Int -> IO () -> IO s -> IO a -> IO (Around a s)
 writingAround Hook{hookCount, hookAt} at write observe action = do
     writeIORef hookCount 0
     started <- newIORef Nothing

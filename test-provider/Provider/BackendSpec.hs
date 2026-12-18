@@ -798,9 +798,9 @@ exclusion template = describe "a read of the held point and a commit of the stor
                     putMVar readerId (asyncThreadId reader)
                     timeout 10000000 (takeMVar blocked)
                         >>= maybe (fail "the read never asked for the clock") pure
-                    ( withAsync (try @SomeException (leave rig)) $
-                        finishedOk "the commit while a read waits for the clock"
-                        )
+                    withAsync
+                        (try @SomeException (leave rig))
+                        (finishedOk "the commit while a read waits for the clock")
                         `finally` putMVar release ()
                     wait reader >>= void . answered
     it
@@ -820,9 +820,9 @@ exclusion template = describe "a read of the held point and a commit of the stor
                     >>= maybe (fail "the commit never asked for the clock") pure
                 -- the commit waits for the clock beyond a cancellation: let it go
                 ( do
-                    named <- timeout 10000000 (asked rig)
-                    fmap (fmap answerAt) named
-                        `shouldBe` Just (Right (AtPoint tip))
+                        named <- timeout 10000000 (asked rig)
+                        fmap (fmap answerAt) named
+                            `shouldBe` Just (Right (AtPoint tip))
                     )
                     `finally` putMVar release ()
                 finishedOk "the commit" writer
